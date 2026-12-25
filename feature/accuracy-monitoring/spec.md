@@ -4,8 +4,13 @@
 
 本文档规定基于 vllm 的在线精度异常检测中间件 `anomaly_middleware` 的功能行为、输入输出契约与验收标准。
 中间件通过 vLLM 的 `--middleware` 插件部署，监控推理异常现象，具体功能包括：拦截推理请求、
-强制采集 logprobs 和 token_id、后台运行算法异常检测、不影响客户端请求响应状态返回、
-并通过独立 Prometheus 端点暴露检测结果。整个过程客户端无感知。
+注入轻量采集参数（默认仅 `return_token_ids`；logprob 模式注入 logprobs 组）、后台运行算法异常
+检测、不影响客户端请求响应状态返回、并通过独立 Prometheus 端点暴露检测结果。整个过程客户端无感知。
+
+检测算法双模式共存，由 `VLLM_ANOMALY_TOP_LOGPROBS` 选择（§2.11）：**token 模式**（默认，
+未设置）为纯 Token 序列检测——生僻字/乱码合并检出（ill_type=1）+ 重复检出（3），无 NaN；
+**logprob 模式**（设置 1-20）为 logprobs 滑窗检测——生僻字（1）/乱码（2）/重复（3）/NaN（4）。
+模式在启动期决定，运行期不可变（§4.13）。
 
 适用范围：vLLM 的 `/v1/chat/completions` 与 `/v1/completions` 在线推理请求端点，
 流式与非流式在线推理请求均覆盖。
@@ -26,16 +31,21 @@ vLLM 进程内）与 **PD 分离模式**（§6，检测能力上移至服务化�
 - `GET /v1/models` → 原样转发。
 - `GET /v1/chat/completions` → 原样转发。
 
-### 2.2 强制 logprobs、token_id 采集
+### 2.2 检测参数采集与注入
 
-- 对每个被拦截请求，缓存客户端原始 logprobs、token_id 等相关采集参数，供响应恢复；
+- 对每个被拦截请求，缓存客户端原始采集参数快照（logprobs、top_logprobs、
+  return_tokens_as_token_ids、return_token_ids、n 等），供响应恢复剥离判定；
 
-- 无视客户端请求原值，对请求体强制注入检测所需参数：chat 设 `logprobs=true`、
-`top_logprobs=<N>`、`return_tokens_as_token_ids=true`；completions 设 `logprobs=<N>`、
-`return_tokens_as_token_ids=true`，其中 N 默认设置为20。请求 `Content-Length` 修正为新 body 长度。
+- **token 模式（默认）**：仅注入 `return_token_ids=true`（chat/completions 同名参数；
+  vLLM 响应按 choice 返回精确采样 token_ids，流式逐 chunk delta，引擎零 logprobs 计算）；
+- **logprob 模式**（`VLLM_ANOMALY_TOP_LOGPROBS=N`，N∈[1,20]）：chat 注入 `logprobs=true`、
+  `top_logprobs=max(客户端原值,N)`、`return_tokens_as_token_ids=true`；completions 注入
+  `logprobs=max(客户端原值,N)`、`return_tokens_as_token_ids=true`；同时**两模式均注入
+  `return_token_ids=true`** 用于 prompt_token_ids 落盘留档（引擎零开销）。
+  请求 `Content-Length` 修正为新 body 长度。
 
 
-**验收**
+""**验收（logprob 模式注入；token 模式见下方补充）**
 - chat 请求下，客户端未带 logprobs 的  → 转发 body 含 `logprobs=true`、`top_logprobs=<N>` 和
   `return_tokens_as_token_ids=true`，`Content-Length` 反映新长度。
 - chat 请求下，客户端配置 `logprobs=True` 和 `top_logprobs=5` 且配置 N=20 → 转发 `top_logprobs=20`，原 5 被内部保留用于恢复。
@@ -46,6 +56,8 @@ vLLM 进程内）与 **PD 分离模式**（§6，检测能力上移至服务化�
 - completions 请求下，客户端配置 `logprobs=10`且配置 N=5 → 转发 `logprobs=10`，原 10 被内部保留用于恢复。
 - chat 和 completions 请求下，客户端未带`return_tokens_as_token_ids=True`的 → 转发 body 含`return_tokens_as_token_ids=True`，原默认参数`return_tokens_as_token_ids=False` 被内部保留用于恢复。
 - chat 和 completions 请求下，客户端请求设置 `n=4` → `n=4`参数被内部保留用于恢复。
+- **token 模式补充**：chat 和 completions 转发 body 仅含 `return_token_ids=true`（不注入
+  logprobs 组），`Content-Length` 反映新长度。
 
 ### 2.3 客户端透明响应恢复
 
@@ -55,6 +67,10 @@ vLLM 进程内）与 **PD 分离模式**（§6，检测能力上移至服务化�
 - 客户端未请求 `return_tokens_as_token_ids=True` → 恢复响应中默认不得出现任何 `token_id:` 前缀字符串；
   token 文本经 `TokenTextResolver`（§2.15）以 `decode([id])` 还原，resolver 优先、`bytes` 兜底（仅当解码出真实
   文本且不含 `token_id:` 前缀）、无法还原时按 §4.7 例外分流（触发降级 → `token_id:NNN`，未触发 → null）。
+- 中间件注入的 `token_ids`（choices[i] 内；非流式整段、流式每 chunk）与 `prompt_token_ids`
+  （chat 响应顶层、completions choices[i] 内；流式均仅首 chunk）一律剥离置 null——剥离后
+  客户端响应与无中间件时逐字节一致；客户端自带 `return_token_ids=true` 时不剥离（快照恢复）；
+  客户端自带 logprobs（Class B）字段保持原样，文本 token（非 `token_id:` 前缀）不做 id 解析。
 - 适用于 chat 与 completions，流式与非流式。
 
 **验收**
@@ -73,12 +89,14 @@ vLLM 进程内）与 **PD 分离模式**（§6，检测能力上移至服务化�
 - completions 客户端设置`logprobs=3`、`return_tokens_as_token_ids=True` →  截断 `top_logprobs`，取前 3 项数据，且每项原样保留 `token_id:`。
 - chat 和 completions 客户端设置`logprobs=10`，而推理服务环境变量设置top-logprobs 数 N=4  → body 内 top-logprobs 的数量取二者最大值 10，推理请求输出的每个 token 有 10 项数据，送至检测截断前 4 项数据，返回给客户端 10 项数据。
 - chat 和 completions 请求下，客户端请求设置 `n=4` → 循环处理 4 份候选结果，客户端输出格式按上述方法验收 
-
+- **token 模式补充**：客户端响应不含 `token_ids`/`prompt_token_ids`（注入字段已剥离），
+  与无中间件响应逐字节一致；客户端自带 logprobs 的 `tokens[]`/`top_logprobs[]` 文本原样保留。
 
 ### 2.4 流式安全转发
 
 对 `text/event-stream` 响应，保持流式响应原始机制，对 chunk 结果进行处理，缓存 logprobs 和 token_id 数据，转换为用户原始响应格式逐事件增量转发，不缓冲整流。终端 `data: [DONE]` 保留。
-跨 body 块的半事件先重组再处理。
+跨 body 块的半事件先重组再处理。token 模式下，SSE 处理器同步逐 chunk 累积 delta
+`token_ids` 与首个 chunk 的 `prompt_token_ids`（与文本累积同一框架）。
 
 
 **验收**
@@ -88,17 +106,26 @@ vLLM 进程内）与 **PD 分离模式**（§6，检测能力上移至服务化�
 
 ### 2.5 异常检测执行
 
-对每个被选中检测的请求：
-- 针对单请求单输出，对输出 choice 抽取 top-k logprobs 与 token_ids（numpy 数组，
-  已降序排列），提交检测后端；`tokens` 不再单独提取，检测器内部取 `token_ids[:, 0]`
-  （top-1 after stable sort）作为输出 token 序列用于 n-gram/滑窗/轨迹检测；
+对每个被选中检测的请求（响应终态后整条轨迹检测，fire-and-forget，不做流式增量检测）：
 
-- 针对单请求多候选输出的情况，循环抽取输出 choice 中的 top-k logprobs 与 token_ids
-  （numpy 数组），数据用列表存储，送入检测，异常检测结果都应该上报，不能被覆盖。
+- **token 模式**：检测输入 = per-choice 精确采样 token_ids 序列（`choices[i].token_ids`，
+  流式为逐 chunk delta 累积）；`TokenILLDetector` 对整条序列一次性检测——生僻字/乱码合并
+  （ill_type=1：bad_utf8 增量解码 + 门控 GBDT）与重复（ill_type=3：64-token 块边界
+  V/RUN/M 组件）同时命中时按最早触发前缀长度 `fired_at` 仲裁（更早者胜、同位置并列
+  优先 ill_type=1）；ill_type=1 返回全部异常 token 位置（webui 高亮所需）；单候选异常
+  （如 token id 越界）捕获计 error、该候选按正常返回；响应缺失 `token_ids` 字段 → 计
+  `vllm_anomaly_token_source_miss_total` + 跳过该请求检测（log error），不做运行期模式切换；
+- **logprob 模式**：针对单请求单输出，对输出 choice 抽取 top-k logprobs 与 token_ids
+  （numpy 数组，已降序排列），提交检测后端；`tokens` 不再单独提取，检测器内部取
+  `token_ids[:, 0]`（top-1 after stable sort）作为输出 token 序列用于 n-gram/滑窗/轨迹检测；
+  NaN（ill_type=4）检查保留在 logprob 检测入口，token 模式不产出。
+
+- 针对单请求多候选输出的情况，循环抽取输出 choice 数据（两模式各自输入形态），数据用
+  列表存储，送入检测，异常检测结果都应该上报，不能被覆盖。
 
 检测结果按 `ill_type` 分类：
-0=normal,1=rare_character,2=garbled,3=repetition,4=nan_value。
-检测仅在响应全部发送给客户端后调度（fire-and-forget），客户端不等待检测。
+0=normal,1=rare_character（token 模式=生僻字/乱码合并）,2=garbled,3=repetition,4=nan_value；
+token 模式仅产出 1/3。检测仅在响应全部发送给客户端后调度（fire-and-forget），客户端不等待检测。
 
 
 **验收**
@@ -128,6 +155,10 @@ vLLM 进程内）与 **PD 分离模式**（§6，检测能力上移至服务化�
 零拷贝读取后逐候选检测。
 
 单请求多候选输出下，各候选在工作进程内独立检测，异常检测结果都上报，不能被覆盖。
+
+双算法按 `algo` 分发：`logprob` 传 (n, T, K) logprobs/token_ids 矩阵（`ILLDetector` +
+detector.yaml + tk2cat）；`token` 传 (n, T) int32 采样序列（`TokenILLDetector`，每 worker
+一次性构建词表 bundle，进程级缓存）。
 
 **验收**
 - 两个被选中请求同时完成 → 两路检测并行执行（两个工作进程同时工作），而非串行。
@@ -169,6 +200,10 @@ vLLM 进程内）与 **PD 分离模式**（§6，检测能力上移至服务化�
   body 为 Prometheus 文本暴露。
 - 下游无 `/anomaly/metrics` 路由 → 中间件上报不会报错，详细情况记录日志。
 - `vllm_anomaly_monitor_rate` Gauge：当前异常监控概率（运行时可更新）。
+- `vllm_anomaly_algorithm{mode="token|logprob"}` Gauge：当前生效算法模式（启动期决定，
+  生效侧 1、另一侧 0；含软降级场景显式体现）。
+- `vllm_anomaly_token_source_miss_total` Counter：token 模式下响应缺失 token_ids 计数
+  （持续增长提示人工介入，不做运行期模式切换）。
 
 ### 2.11 环境变量配置
 
@@ -183,17 +218,29 @@ vLLM 进程内）与 **PD 分离模式**（§6，检测能力上移至服务化�
   （`--tokenizer` → `--model` 位置参数），无需用户额外配置。
 - `VLLM_ANOMALY_DETECTOR_WORKERS` 非正整数 → 服务启动失败并报错。
 - `VLLM_ANOMALY_CONFIG_PATH`（默认 `/anomaly/config`）：动态配置端点路径。
+- `VLLM_ANOMALY_TOP_LOGPROBS`（默认未设置）：**算法选择器**——未设置 → token 模式
+  （纯 Token 序列检测）；设置 1-20 → logprob 模式（注入宽度=该值）；非法取值（非 1-20
+  整数）→ 服务启动失败并报错。
 
 
 ### 2.12 检测器配置路径
 
 检测后端算法默认参数文件路径固定为 `configs/detector.yaml`（项目根目录），不可通过 env 覆盖。
 启动期 `resolve_config_path()` 检查文件存在性，文件不存在 → 报错终止启动（fail-fast），
-提示文件路径，不进入降级模式。
+提示文件路径，不进入降级模式。该文件为 **logprob 模式专用**。
+
+**token 模式配置**独立于 detector.yaml：`configs/repetition.json`（重复检测阈值，V/RUN/M
+组件）与 `configs/rare_chars_model.npz`（生僻字 GBDT 模型）；RareChar 判定阈值
+（GB_GATE=0.05、score>3.85 且字母类）硬编码于 `token_detector.py` 模块常量（对齐上游，
+不设配置文件）。启动期词表 bundle 预热（`load_vocab_bundle(tokenizer_path)`）失败 →
+软降级 logprob（§2.13），不终止启动。
 
 **验收**
 - `configs/detector.yaml` 存在 → 使用该路径。
-- `configs/detector.yaml` 缺失 → vllm serve 启动失败并报错，错误信息提示文件路径。
+- `configs/detector.yaml` 缺失 → vllm serve 启动失败并报错，错误信息提示文件路径
+  （logprob 模式；token 模式不依赖该文件）。
+- `configs/repetition.json` / `configs/rare_chars_model.npz` 缺失或非法 → 词表预热失败
+  → 软降级 logprob（记 WARNING + algorithm gauge 显式体现）。
 
 ### 2.13 优雅降级——检测功能不可用
 
@@ -206,6 +253,12 @@ vLLM 进程内）与 **PD 分离模式**（§6，检测能力上移至服务化�
 
 `tk2cat` 生成失败为软降级（启动期）：无词表检测模式（算法内置 `get_tk2cat()→(None,None)`
 降级路径），rare/garbled 走 top1 logprob，repetition/trajectory 不受影响，记 WARNING。
+
+**双算法软降级（启动期）**：token 模式可用性 = vLLM 协议支持 `return_token_ids`
+（`ChatCompletionRequest/CompletionRequest.model_fields` 特性检测）且词表 bundle 可构建；
+任一不满足 → 软降级 logprob（WARNING 日志 + `vllm_anomaly_algorithm` gauge 显式体现，
+该部署恢复注入 logprobs）。模式决定在启动期、无运行期竞态；运行期 miss（响应缺失
+token_ids）只计数告警（连续 ≥32 输出人工介入提示），不做运行期模式切换。
 
 指标端点独立可达报零值。降级绝不改变客户端响应。
 
@@ -252,6 +305,9 @@ strip 路径，检测侧抽取继续用 token_id 整数、不动）。`vllm serv
 `decode([id])`；resolver 缺失/未解析 → 退回 `bytes`（仅当解码出真实文本且不含 `token_id:` 前缀）；都无 →
 `fallback_to_id=True` 时回退 `token_id:NNN`（§4.7 降级例外），否则 null。completions 无 `bytes`，
 单 token decode 失败时按触发条件命中与否分流：触发 → `token_id:NNN`，未触发 → null。
+**非 `token_id:` 前缀的字符串输入原样返回**：token 模式下客户端自带 logprobs 未注入
+rtati，`tokens[]`/`top_logprobs[]` 键为引擎 detokenize 文本——不做 id 解析、原样保留
+（Class B 契约，防文本被误判为 token id 置 null）。
 
 **降级**：tokenizer 在启动期同步加载（§2.15），加载失败即终止启动（不软降级），故运行期
 resolver 恒可用。单 token `decode([id])` 报错时 `resolve()` 返回 None（逐 token，不终止推理），
@@ -280,8 +336,15 @@ pickle 文件（dict，key=异常编号，value=异常信息）。环境变量 `
 控制是否落盘。
 
 - 异常信息字段：`time`（检出时间 Unix 秒）、`prompt`（请求 prompt 字段：chat 取 `messages`、
-  completions 取 `prompt`）、`ill_type`（检出类型，数值型）、`topk_logprobs`（topk 信息，列表）、
-  `tokens_ids`（输出 token_id 数据，列表）、`text`（该候选输出文本）、`model_name`（模型名）。
+  completions 取 `prompt`）、`ill_type`（检出类型，数值型）、`algo`（检出算法模式
+  `"token"`/`"logprob"`，与 `vllm_anomaly_algorithm` gauge 取值一致）、`locations`
+  （token 级异常位置 `{"hits": [...], "windows": [...]}`，**两算法同构**：ill_type=1 为全部
+  异常 token 位置（含 `rule`），ill_type=3 为 `kind="repet"` 窗口——webui 历史导入直接
+  对齐高亮，无需重算；文本对齐（token→字符）由 webui 侧按需完成）、
+  `topk_logprobs`（topk 信息，仅 logprob 模式）、`tokens_ids`（topk token_id，
+  仅 logprob 模式）、`text_tokenids`（输出 token id 序列；token 模式=精确采样序列，与文本逐
+  token 对齐）、`prompt_tokenids`（输入 prompt token ids，**两模式均保存**）、`text`
+  （该候选输出文本）、`reasoning_content`（thinking 模型思维链）、`model_name`（模型名）。
 - 保存粒度：按异常候选，每个异常候选独立编号、独立记录；正常候选不保存。
 - 路径模式：值以 `.pkl` 结尾→文件模式（路径即文件名）；否则→文件夹模式（文件名=`<served_model_name>.pkl`）。
 - 启动期路径校验（fail-fast）：文件夹模式目录必须预先存在；文件模式父目录必须预先存在；
@@ -352,8 +415,10 @@ pickle 文件（dict，key=异常编号，value=异常信息）。环境变量 `
 
 - 非流式：`extract_*_response(data) -> list[(np.ndarray, np.ndarray)]`（per choice: logprobs, token_ids）。
 - 流式：`SSEStreamProcessor.get_detection_data() -> (logprobs_all, token_ids_all)`。
-- 调度：`schedule_detection(runner, logprobs_list, token_ids_list, *, request_id, model, metrics, pending_tasks)`
-  分配 SharedMemory + 写入两数组 + 构造元数据（buffer 名称 + 形状 + 偏移 + choice_lengths）后提交检测。
+- 调度：`schedule_detection(runner, logprobs_list, token_ids_list, *, request_id, model,
+  metrics, pending_tasks, mode="logprob"|"token", text_tokenids, prompt_tokenids)`
+  分配 SharedMemory + 写入数组 + 构造元数据（buffer 名称 + 形状 + 偏移 + choice_lengths +
+  algo）后提交检测：`logprob` 传 (n, T, K) 矩阵；`token` 仅传 (n, T) int32 采样序列。
   `model` 仅用于指标标签，不参与检测。
 
 ### 3.5 指标
@@ -390,6 +455,14 @@ pickle 文件（dict，key=异常编号，value=异常信息）。环境变量 `
     不设 `enabled=False` + 不标记全局不可用 + 后续请求继续检测。
 12. **tokens 派生**：`tokens` 不再单独传递，由 `token_ids[:, 0]`（top-1 after stable sort）派生，
     用于 n-gram/滑窗/轨迹检测。
+13. **双算法启动期定模式**：`VLLM_ANOMALY_TOP_LOGPROBS` 决定算法模式（未设置=token、
+    1-20=logprob），启动期决定、运行期不可变；软降级（协议不支持/词表预热失败）仅在
+    启动期发生，运行期 miss 只计数告警、不切换模式。
+14. **注入字段剥离契约**：中间件注入的 `token_ids` 与 `prompt_token_ids` 在响应侧一律剥离
+    （客户端未索取时置 null，剥离后与无中间件逐字节一致）；客户端自带
+    `return_token_ids`/logprobs 字段保持原样（Class B 文本 token 不做 id 解析）。
+15. **token 模式检测输入=精确采样序列**：`text_tokenid=token_ids` 与文本逐 token 对齐，
+    前端高亮复用 hits/windows 契约；NaN（ill_type=4）仅 logprob 模式产出。
 
 ## 5. 验收标准总览
 
@@ -413,6 +486,12 @@ pickle 文件（dict，key=异常编号，value=异常信息）。环境变量 `
 - 工作进程异常时，不影响其他进程，异常计数 +1，池自动重建。
 - 推理期检测器异常 → 计 error，客户端不受影响，异常情况详细记录至日志，后续请求正常检测。
 - 单插件部署，构造 `(app)` 无 kwargs。
+- **token 模式（默认）**：注入仅 `return_token_ids=true`；响应注入字段剥离后与无中间件
+  逐字节一致；检出 ill_type ∈ {1,3}（1=生僻字/乱码合并），`fired_at/reason/algo/
+  prompt_tokenids` 随记录落盘；响应缺失 token_ids → 计 miss counter + 跳过该请求检测。
+- `VLLM_ANOMALY_TOP_LOGPROBS=1-20` → logprob 行为（§2.2/§2.5/§2.15 原验收）。
+- vLLM 协议不支持 `return_token_ids` 或词表预热失败 → 启动期软降级 logprob，
+  `vllm_anomaly_algorithm` gauge 显式体现。
 - PD 分离模式（proxy 集成）的功能规格与验收标准见 §6。
 
 ## 6. PD 分离部署规格（proxy 集成）
@@ -472,9 +551,11 @@ proxy 所在服务器通常无模型文件，PD 模式**不加载 tokenizer**。
 
 ### 6.3 请求参数注入与响应恢复
 
-注入/恢复规则与单机模式完全一致（§2.2/§2.3/§2.15）：选中检测的请求在 proxy 转发路径上
-注入 `logprobs`/`top_logprobs`/`return_tokens_as_token_ids`（注入值 = `max(客户端原值, N)`），
-响应按客户端原始参数恢复（logprobs=null / topk 截断 / token 文本还原）。
+注入/恢复规则与单机模式完全一致（§2.2/§2.3/§2.15），双算法同单机（§4.13 启动期定模式）：
+token 模式（默认）注入 `return_token_ids=true`（仅此一项）；logprob 模式注入
+`logprobs`/`top_logprobs`/`return_tokens_as_token_ids`（注入值 = `max(客户端原值, N)`）。
+响应按客户端原始参数恢复（注入的 token_ids/prompt_token_ids 剥离、logprobs=null /
+topk 截断 / token 文本还原）。
 
 - 注入作用于 proxy 发往 D 节点的推理请求；发往 P 节点的 prefill 请求因复制请求体同样
   携带注入参数（`max_tokens=1`，top-k 计算开销可忽略），其响应仅被 proxy 消费，不做恢复。

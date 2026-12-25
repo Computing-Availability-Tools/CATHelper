@@ -39,6 +39,7 @@ class AnomalyEvent:
     ill_type: str
     choice_index: str
     source: str = "live"  # "live" | "imported"
+    algo: str = "logprob"  # 检出算法模式（"token" | "logprob"），文案渲染依据
 
 
 @dataclass
@@ -67,6 +68,7 @@ class Snapshot:
         detected: Optional[Dict[Tuple[int, str, str], int]] = None,
         gauges: Optional[Dict[Tuple[str, str], int]] = None,
         duration: Optional[Dict[str, float]] = None,
+        algo_mode: Optional[str] = None,
     ):
         self.instance = instance
         self.ts = ts if ts is not None else time.time()
@@ -75,6 +77,7 @@ class Snapshot:
         self.detected = detected or {}
         self.gauges = gauges or {}
         self.duration = duration
+        self.algo_mode = algo_mode  # "token" | "logprob" | None（未观测）
 
     @property
     def models(self) -> List[str]:
@@ -124,7 +127,8 @@ class EventSynthesizer:
                 eid = self._alloc_id()
                 d.events.append(
                     AnomalyEvent(id=eid, ts=cur.ts, instance=cur.instance,
-                                 model=model, ill_type=name, choice_index=str(choice))
+                                 model=model, ill_type=name, choice_index=str(choice),
+                                 algo=cur.algo_mode or "logprob")
                 )
             d.anomalies_total += delta
             d.by_type[name] += delta

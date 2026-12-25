@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import dataclass
 from typing import Any, List, Optional, Tuple
@@ -154,11 +155,29 @@ def _scan_hf_cache_candidates(hint: str) -> List[str]:
     return candidates
 
 
-def acquire_tokenizer_sync(explicit: Optional[str] = None) -> Any:
-    """返回 tokenizer 对象。启动期同步调用。
+def resolve_local_source(source: str) -> Optional[str]:
+    """把 tokenizer 来源解析为本地路径（目录/文件原样返回；HF repo_id 经 snapshot 解析）。
+
+    解析失败（非本地路径且缓存未命中）返回 None。
+    """
+    expanded = os.path.expanduser(source)
+    if os.path.isdir(expanded) or os.path.isfile(expanded):
+        return expanded
+    try:
+        from huggingface_hub import snapshot_download
+
+        return snapshot_download(expanded, local_files_only=True)
+    except Exception as exc:
+        logger.info("snapshot_download(%r) 失败: %s", expanded, exc)
+        return None
+
+
+def acquire_tokenizer_with_source(explicit: Optional[str] = None) -> Tuple[Any, Optional[str]]:
+    """返回 (tokenizer 对象, 成功加载的本地源路径)。启动期同步调用。
 
     优先级：explicit(env) → --tokenizer(argv) → --model(argv) → HF 缓存扫描
     → 全部失败 raise（提示设置 VLLM_ANOMALY_TOKENIZER_MODEL）。
+    源路径供 token 模式词表构建使用（repo_id → 本地快照路径解析）。
     """
     candidates: List[Tuple[str, str]] = []
 
@@ -182,7 +201,8 @@ def acquire_tokenizer_sync(explicit: Optional[str] = None) -> Any:
         seen.add(path)
         try:
             logger.info("尝试加载 tokenizer (%s): %r", label, path)
-            return _from_pretrained(path, local_files_only=True)
+            tok = _from_pretrained(path, local_files_only=True)
+            return tok, (resolve_local_source(path) or path)
         except Exception as exc:
             logger.info("from_pretrained(%s %r) 失败: %s", label, path, exc)
 
@@ -199,7 +219,8 @@ def acquire_tokenizer_sync(explicit: Optional[str] = None) -> Any:
             seen.add(repo_id)
             logger.info("cache scan: %r -> %r", hint, repo_id)
             try:
-                return _from_pretrained(repo_id, local_files_only=True)
+                tok = _from_pretrained(repo_id, local_files_only=True)
+                return tok, (resolve_local_source(repo_id) or repo_id)
             except Exception as exc:
                 logger.warning("from_pretrained(cache %r) 失败: %s", repo_id, exc)
 
@@ -209,6 +230,12 @@ def acquire_tokenizer_sync(explicit: Optional[str] = None) -> Any:
         "`vllm serve <model>` 的实际值"
         "（或 `--tokenizer` 的值，如使用独立 tokenizer）。"
     )
+
+
+def acquire_tokenizer_sync(explicit: Optional[str] = None) -> Any:
+    """返回 tokenizer 对象（acquire_tokenizer_with_source 的便捷封装）。"""
+    tok, _ = acquire_tokenizer_with_source(explicit)
+    return tok
 
 
 class TokenTextResolver:
@@ -236,3 +263,55 @@ class TokenTextResolver:
             return None
         self._cache[tid] = s
         return s
+
+    def eos_token_ids(self) -> set:
+        """EOS token id 集合（tokenizer.eos_token_id ∪ generation_config.eos_token_id）。
+
+        供 localization 截掉解码重建文本尾部的 eos 标记（保存的 text 不含 eos，
+        不截掉会把短输出的相似度拉到对齐阈值之下）。
+        """
+        ids: set = set()
+
+        def _add(v: Any) -> None:
+            if isinstance(v, bool):
+                return
+            if isinstance(v, int):
+                ids.add(v)
+            elif isinstance(v, (list, tuple)):
+                for x in v:
+                    if isinstance(x, int) and not isinstance(x, bool):
+                        ids.add(x)
+
+        try:
+            _add(getattr(self._tok, "eos_token_id", None))
+        except Exception:
+            pass
+        try:
+            _add(getattr(getattr(self._tok, "generation_config", None), "eos_token_id", None))
+        except Exception:
+            pass
+        return ids
+
+    def decode_ids(self, token_ids: Any) -> Optional[str]:
+        """组解码：多 token 一起解码（localization 字节碎片合并专用）。
+
+        字节级 BPE（Qwen 等）会把多字节字符拆成多个字节 token，单 token 解码
+        只能得到 U+FFFD 碎片；整组 decode 可还原原字符，align_text 才能与
+        输出文本精确对齐。失败返回 None（调用方按不完整单元处理）。
+        """
+        if not isinstance(token_ids, (list, tuple)) or not token_ids:
+            return None
+        ids: List[int] = []
+        for tid in token_ids:
+            try:
+                v = int(tid)
+            except (TypeError, ValueError):
+                return None
+            if v < 0:
+                return None
+            ids.append(v)
+        try:
+            s = self._tok.decode(ids)
+        except Exception:
+            return None
+        return s if s else None

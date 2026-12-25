@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -71,6 +72,23 @@ _BOOL_OPTIONAL: dict[str, str] = {
     "use_tqdm_status_bar": "use-tqdm-status-bar",
 }
 
+
+def _npu_hbm_usage() -> tuple[int, int]:
+    """解析 npu-smi info 输出，返回 (已用HBM_MB, 总HBM_MB)；不可用返回 (0, 0)。
+
+    npu-smi 输出中 AICore 行为 "0 / 0"、HBM 行为 "2881 / 32768"，取最后一个
+    分母 >=1000 的 "used / total" 对即 HBM 用量。"""
+    try:
+        proc = subprocess.run(
+            ["npu-smi", "info"], capture_output=True, text=True, timeout=15
+        )
+        out = proc.stdout or ""
+    except Exception:
+        return (0, 0)
+    for used, total in reversed(re.findall(r"(\d+)\s*/\s*(\d+)", out)):
+        if int(total) >= 1000:
+            return int(used), int(total)
+    return (0, 0)
 
 class VllmLauncher:
     def __init__(self, model_cfg: dict, workspace: str, report_dir: str, *, port: int | None = None):
@@ -307,6 +325,24 @@ class VllmLauncher:
             except Exception:
                 pass
             self.proc = None
+            self._wait_for_device_memory_release()
+
+    def _wait_for_device_memory_release(self, timeout_s: float = 120.0) -> bool:
+        """等待加速卡 HBM 释放后再返回（swap 场景必需）。
+
+        进程退出后 HBM 释放存在秒级延迟；stop 后立刻 start 新实例会因
+        "Free memory ... is less than desired GPU memory utilization" 启动失败。
+        设备查询不可用时退化为短暂固定等待。"""
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            used, total = _npu_hbm_usage()
+            if total <= 0:
+                time.sleep(5.0)  # 查询不可用（如 GPU 机器）：固定退化等待
+                return True
+            if used <= max(5000, int(total * 0.2)):
+                return True  # 已回到近空闲水位
+            time.sleep(2.0)
+        return False
         if self._log_file is not None:
             try:
                 self._log_file.close()

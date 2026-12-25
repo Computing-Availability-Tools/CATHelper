@@ -234,6 +234,25 @@ def test_live_detection_runs_without_errors(client):
         resp = client.post(path, json=body)
         assert resp.status_code == 200
 
+    import time
+
+    # 检测为 fire-and-forget 后台任务：留出执行窗口再读指标
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        time.sleep(0.5)
+        after = client.get("/anomaly/metrics").text
+
+        def _counter_now(text, name):
+            for line in text.splitlines():
+                if line.startswith(f"{name} "):
+                    return float(line.split()[-1])
+            return 0.0
+
+        if _counter_now(after, "vllm_anomaly_requests_total") >= _counter_now(
+            before, "vllm_anomaly_requests_total"
+        ) + 3:
+            break
+
     after = client.get("/anomaly/metrics").text
 
     def _counter(text, name):

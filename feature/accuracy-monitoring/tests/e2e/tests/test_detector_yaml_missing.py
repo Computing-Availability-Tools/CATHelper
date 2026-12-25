@@ -24,7 +24,8 @@ def detector_missing_service(vllm_service_factory, model_yaml):
             {
                 "model": model_yaml,
                 "middleware": True,
-                "env": {},
+                # detector.yaml 为 legacy 专用配置（design §5.5）→ 用例固定 legacy 模式
+                "env": {"VLLM_ANOMALY_TOP_LOGPROBS": "20"},
                 "with_injector": False,
                 "expect_fail": True,
                 "fail_fast_timeout": float(

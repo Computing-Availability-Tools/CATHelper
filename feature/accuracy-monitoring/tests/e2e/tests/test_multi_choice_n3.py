@@ -10,7 +10,7 @@ pytestmark = pytest.mark.asyncio
 @pytest.mark.nightly
 @pytest.mark.inject
 async def test_multi_choice_n3(
-    vllm_service_b, injector, http_client, metrics_client, served_name, anomaly_data,
+    vllm_service_legacy, injector, legacy_http, legacy_metrics, served_name, anomaly_data,
 ):
     if not injector.health_check():
         pytest.skip("injector infrastructure not available")
@@ -26,18 +26,18 @@ async def test_multi_choice_n3(
     }
     injector.set_override("run_async", payload, count=1)
 
-    before = metrics_client.get_counter("vllm_anomaly_requests_total")
-    before_c1 = metrics_client.get_counter(
+    before = legacy_metrics.get_counter("vllm_anomaly_requests_total")
+    before_c1 = legacy_metrics.get_counter(
         f'vllm_anomaly_detected_total{{ill_type="1",model="{served_name}",choice_index="1"}}'
     )
-    before_c0 = metrics_client.get_counter(
+    before_c0 = legacy_metrics.get_counter(
         f'vllm_anomaly_detected_total{{ill_type="1",model="{served_name}",choice_index="0"}}'
     )
-    before_c2 = metrics_client.get_counter(
+    before_c2 = legacy_metrics.get_counter(
         f'vllm_anomaly_detected_total{{ill_type="1",model="{served_name}",choice_index="2"}}'
     )
 
-    resp = await http_client.chat(
+    resp = await legacy_http.chat(
         messages=[{"role": "user", "content": "Hello"}],
         n=3,
     )
@@ -46,34 +46,34 @@ async def test_multi_choice_n3(
     assert len(body["choices"]) == 3
 
     # requests_total 按请求计数（+1，非按候选）
-    metrics_client.wait_for(
+    legacy_metrics.wait_for(
         "vllm_anomaly_requests_total",
         lambda v: v - before >= 1,
         timeout=15.0,
     )
-    after = metrics_client.get_counter("vllm_anomaly_requests_total")
+    after = legacy_metrics.get_counter("vllm_anomaly_requests_total")
     assert after - before == 1
 
     # 异常候选按 choice_index="1" 独立计数，choice 0/2 不覆盖
-    metrics_client.wait_for(
+    legacy_metrics.wait_for(
         f'vllm_anomaly_detected_total{{ill_type="1",model="{served_name}",choice_index="1"}}',
         lambda v: v - before_c1 >= 1,
         timeout=15.0,
     )
-    after_c1 = metrics_client.get_counter(
+    after_c1 = legacy_metrics.get_counter(
         f'vllm_anomaly_detected_total{{ill_type="1",model="{served_name}",choice_index="1"}}'
     )
     assert after_c1 - before_c1 == 1
-    after_c0 = metrics_client.get_counter(
+    after_c0 = legacy_metrics.get_counter(
         f'vllm_anomaly_detected_total{{ill_type="1",model="{served_name}",choice_index="0"}}'
     )
     assert after_c0 - before_c0 == 0
-    after_c2 = metrics_client.get_counter(
+    after_c2 = legacy_metrics.get_counter(
         f'vllm_anomaly_detected_total{{ill_type="1",model="{served_name}",choice_index="2"}}'
     )
     assert after_c2 - before_c2 == 0
 
-    gauge = metrics_client.get_gauge(
+    gauge = legacy_metrics.get_gauge(
         f'vllm_anomaly_last_rare_character{{model="{served_name}"}}'
     )
     assert gauge == 1

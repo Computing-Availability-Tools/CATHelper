@@ -17,7 +17,8 @@ def test_config_defaults(monkeypatch):
             monkeypatch.delenv(k, raising=False)
     c = PluginConfig.from_env()
     assert c.enabled is True
-    assert c.top_logprobs == 20
+    assert c.algorithm == "logprob"  # 默认 logprob 滑窗算法
+    assert c.top_logprobs is None  # 未设置 → 采集宽度回退 20（不再承担算法切换）
     assert c.metrics_path == "/anomaly/metrics"
     assert c.monitor_rate == 1.0
     assert c.detector_workers == 4
@@ -25,13 +26,15 @@ def test_config_defaults(monkeypatch):
 
 def test_config_env_override(monkeypatch):
     monkeypatch.setenv("VLLM_ANOMALY_ENABLED", "0")
+    monkeypatch.setenv("VLLM_ANOMALY_ALGORITHM", "token")
     monkeypatch.setenv("VLLM_ANOMALY_TOP_LOGPROBS", "5")
     monkeypatch.setenv("VLLM_ANOMALY_MONITOR_RATE", "0.3")
     monkeypatch.setenv("VLLM_ANOMALY_METRICS_PATH", "/x/m")
     monkeypatch.setenv("VLLM_ANOMALY_DETECTOR_WORKERS", "2")
     c = PluginConfig.from_env()
     assert c.enabled is False
-    assert c.top_logprobs == 5
+    assert c.algorithm == "token"
+    assert c.top_logprobs == 5  # 仅宽度语义
     assert c.monitor_rate == 0.3
     assert c.metrics_path == "/x/m"
     assert c.detector_workers == 2
@@ -45,6 +48,28 @@ def test_config_invalid_top_logprobs(monkeypatch):
 
 def test_config_invalid_top_logprobs_high(monkeypatch):
     monkeypatch.setenv("VLLM_ANOMALY_TOP_LOGPROBS", "21")
+    with pytest.raises(ValueError):
+        PluginConfig.from_env()
+
+
+# --------------------------- algorithm --------------------------- #
+def test_config_algorithm_default_logprob(monkeypatch):
+    monkeypatch.delenv("VLLM_ANOMALY_ALGORITHM", raising=False)
+    assert PluginConfig.from_env().algorithm == "logprob"
+
+
+def test_config_algorithm_env_logprob(monkeypatch):
+    monkeypatch.setenv("VLLM_ANOMALY_ALGORITHM", "logprob")
+    assert PluginConfig.from_env().algorithm == "logprob"
+
+
+def test_config_algorithm_case_insensitive(monkeypatch):
+    monkeypatch.setenv("VLLM_ANOMALY_ALGORITHM", " Token ")
+    assert PluginConfig.from_env().algorithm == "token"
+
+
+def test_config_algorithm_invalid_raises(monkeypatch):
+    monkeypatch.setenv("VLLM_ANOMALY_ALGORITHM", "banana")
     with pytest.raises(ValueError):
         PluginConfig.from_env()
 
