@@ -25,6 +25,7 @@ REQUESTS_METRIC = "vllm_anomaly_requests_total"
 DETECTED_METRIC = "vllm_anomaly_detected_total"
 ERRORS_METRIC = "vllm_anomaly_detection_errors_total"
 DURATION_METRIC = "vllm_anomaly_detection_duration_seconds"
+ALGO_METRIC = "vllm_anomaly_algorithm"
 
 ANOMALIES_PATH = "/anomaly/anomalies"
 # 单次增量拉取的异常元数据条数上限（首轮补齐最多拉这么多，其余靠后续轮询）
@@ -125,6 +126,7 @@ def parse_metrics_text(text: str) -> Dict[str, Any]:
     detected: Dict[Tuple[int, str, str], int] = {}
     gauges: Dict[Tuple[str, str], int] = {}
     hist_samples: List[Any] = []
+    algo_mode: Optional[str] = None
 
     try:
         families = text_string_to_metric_families(text)
@@ -148,6 +150,15 @@ def parse_metrics_text(text: str) -> Dict[str, Any]:
                             detected[(ill, model, choice)] = int(float(s.value))
                         except (KeyError, TypeError, ValueError) as exc:
                             logger.warning("跳过损坏的 detected 序列 %s: %s", s.name, exc)
+                elif _family_matches(name, ALGO_METRIC):
+                    # 当前生效检测算法模式（生效侧值=1，label mode）
+                    for s in family.samples:
+                        try:
+                            if int(float(s.value)) == 1 and s.labels.get("mode"):
+                                algo_mode = str(s.labels["mode"])
+                                break
+                        except (TypeError, ValueError):
+                            continue
                 elif name in GAUGE_NAMES:
                     for s in family.samples:
                         try:
@@ -169,6 +180,7 @@ def parse_metrics_text(text: str) -> Dict[str, Any]:
         "detected": detected,
         "gauges": gauges,
         "hist_stats": hist_stats,
+        "algo_mode": algo_mode,
     }
 
 
@@ -289,6 +301,7 @@ class Collector:
             detected=parsed["detected"],
             gauges=parsed["gauges"],
             duration=parsed["hist_stats"],
+            algo_mode=parsed.get("algo_mode"),
         )
         self._store.set_state(inst.name, "online")
         # 记录 metrics 观测到的模型名（含正常请求；供导入模型对应校验使用）

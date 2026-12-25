@@ -97,11 +97,18 @@ async def test_degrade_when_paths_unresolvable(monkeypatch):
     # detector.yaml 不可解析 → 构造期 fail-fast（spec §2.13）。
     # 旧"永久降级透传"行为已移除：缺失配置直接启动失败，不再软降级。
     import anomaly_middleware.middleware as mwmod
+    import anomaly_middleware.token_resolver as tr
+
+    monkeypatch.setattr(
+        tr, "acquire_tokenizer_with_source",
+        lambda explicit=None: (object(), "/tmp"),
+    )
 
     def _raise():
         raise FileNotFoundError("detector.yaml not found")
 
     monkeypatch.setattr(mwmod, "resolve_config_path", _raise)
+    monkeypatch.setenv("VLLM_ANOMALY_TOP_LOGPROBS", "20")  # 采集宽度（算法默认 logprob）
     monkeypatch.delenv("VLLM_ANOMALY_ENABLED", raising=False)
     with pytest.raises(FileNotFoundError):
         AnomalyMiddleware(FakeVLLM(lambda *a: None))

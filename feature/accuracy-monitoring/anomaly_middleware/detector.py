@@ -48,12 +48,16 @@ class DetectionResult:
     is_ill: bool = False
     ill_type: int = 0
     # 检出位置信息（design_anomaly_localization.md §5）：
-    # - hits: 生僻字逐 token 命中 [{idx, token_id, logp_top1, cats?, topk_ids?}]，
-    #   idx 为检测序列（排序后 top-1）中的绝对索引；
+    # - hits: 生僻字逐 token 命中 [{idx, token_id, logp_top1?, cats?, topk_ids?, rule?}]，
+    #   idx 为检测序列中的绝对索引（logprob=排序后 top-1 序列；token=采样序列）；
     # - windows: 乱码/重复触发窗口 [{start, end, kind}]，end 为开区间。
     # 全部为纯 Python 类型（可 pickle 跨进程返回）。
     hits: List[Dict[str, Any]] = field(default_factory=list)
     windows: List[Dict[str, Any]] = field(default_factory=list)
+    # token 模式（纯 Token 序列检测）附加输出：最早触发前缀长度（1-based）与命中规则描述；
+    # logprob 模式恒为默认值。
+    fired_at: int = -1
+    reason: str = "" 
 
 
 # localization 容量上限（防御异常形态输入，保证记录体积可控）

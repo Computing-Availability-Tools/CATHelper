@@ -159,6 +159,9 @@ def _sanitize_hits(hits: Any, seq_len: int) -> List[Dict[str, Any]]:
         cats = h.get("cats")
         if isinstance(cats, list):
             item["cats"] = [str(c) for c in cats][:8]
+        rule = h.get("rule")
+        if isinstance(rule, str) and rule:
+            item["rule"] = rule[:32]
         cands = h.get("topk_ids")
         if isinstance(cands, list):
             ids: List[int] = []
@@ -314,11 +317,11 @@ def _eos_token_ids(resolver: Any) -> set:
 
 
 def _hit_tooltip_fields(hit: Dict[str, Any]) -> str:
-    """命中 tooltip 摘要（token_id / top1 logp / 候选 / 类别）。"""
+    """命中 tooltip 摘要（token_id / 命中规则 / top1 logp / 候选 / 类别）。"""
     parts: List[str] = [f"token_id={hit.get('token_id', -1)}"]
-    lp = hit.get("logp_top1")
-    if lp is not None:
-        parts.append(f"top1_logp={lp:.3f}")
+    rule = hit.get("rule")
+    if rule:
+        parts.append(f"rule={rule}")
     cands = hit.get("topk_ids")
     if cands:
         parts.append("topk=" + ",".join(str(c) for c in cands))
@@ -635,3 +638,61 @@ def build_localization(
         return loc
     except Exception:
         return loc
+
+
+def build_locations(
+    *,
+    ill_type: int,
+    hits: Any,
+    windows: Any,
+    tokenids: Any,
+    text: Any,
+    reasoning_content: Any,
+    resolver: Any,
+    seq_len: int,
+) -> Dict[str, Any]:
+    """构建落盘级异常位置 ``locations``（token 级事实 + 命中点字符区间）。
+
+    复用 ``build_localization`` 对齐内核（thinking 双文本分段/近似映射/EOS 裁剪），
+    仅保留命中点产物，丢弃全量对齐表（char_offsets/align_text）——落盘体积从
+    O(T) 瘦身为 O(命中数)：
+
+    - ``hits``/``windows``：检测器原生事实（token 索引/token_id/rule），原样保留；
+    - ``spans``：{"text": [...], "reasoning": [...]}——命中点字符区间（流内坐标，
+      text_spans 消费方按 align.text_answer_offset 补偿），前端零改动直接高亮；
+    - ``align``：分段/对齐元数据（reasoning_end/text_answer_offset/align_mode/
+      aligned_*/reasoning_text 兜底思维链）。
+
+    全捕获：任何异常返回降级块（仅 token 级事实，无字符区间）。
+    webui 历史导入据此直接渲染高亮，无需 tokenizer、无需重算。
+    """
+    try:
+        loc = build_localization(
+            ill_type=ill_type,
+            hits=hits,
+            windows=windows,
+            tokenids=tokenids,
+            text=text,
+            reasoning_content=reasoning_content,
+            resolver=resolver,
+            seq_len=seq_len,
+        )
+    except Exception as exc:  # noqa: BLE001 —— 落盘级全捕获
+        logger.warning("build_locations 对齐失败（降级为纯 token 级）: %s", exc)
+        loc = {"hits": [], "windows": []}
+    return {
+        "hits": loc.get("hits") or [],
+        "windows": loc.get("windows") or [],
+        "spans": {
+            "text": loc.get("text_spans") or [],
+            "reasoning": loc.get("reasoning_spans") or [],
+        },
+        "align": {
+            "reasoning_end": loc.get("reasoning_end"),
+            "text_answer_offset": loc.get("text_answer_offset") or 0,
+            "align_mode": loc.get("align_mode") or "exact",
+            "aligned_text": bool(loc.get("aligned_text")),
+            "aligned_reasoning": bool(loc.get("aligned_reasoning")),
+            "reasoning_text": loc.get("reasoning_text"),
+        },
+    }

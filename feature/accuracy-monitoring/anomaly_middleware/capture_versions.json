@@ -1,6 +1,0 @@
-{
-  "comment": "capture 已验证的 vLLM 版本清单（normalize_version 规范化后比对）。新版本需跑通 golden 对拍 + 启动探针 + 两实验归因复测后方可加入。",
-  "verified_versions": [
-    "0.18.0"
-  ]
-}

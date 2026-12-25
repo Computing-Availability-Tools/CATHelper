@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -24,6 +25,7 @@ class OriginalParams:
     return_tokens_as_token_ids: bool
     n: int
     stream: bool
+    return_token_ids: bool = False  # 客户端是否自带 return_token_ids（自带则响应不剥离）
 
 
 # --------------------------------------------------------------------------- #
@@ -32,7 +34,7 @@ class OriginalParams:
 def save_original_params(body: Any, is_chat: bool) -> OriginalParams:
     """注入前缓存客户端原始采集参数（供 §3.2 响应恢复）。"""
     if not isinstance(body, dict):
-        return OriginalParams(is_chat, None, None, False, 1, False)
+        return OriginalParams(is_chat, None, None, False, 1, False, False)
     if is_chat:
         logprobs = body.get("logprobs")  # bool|None
         top_logprobs = body.get("top_logprobs")  # int|None
@@ -52,32 +54,38 @@ def save_original_params(body: Any, is_chat: bool) -> OriginalParams:
         return_tokens_as_token_ids=bool(rtati),
         n=n,
         stream=stream,
+        return_token_ids=bool(body.get("return_token_ids", False)),
     )
 
 
-def inject_params(body: Any, is_chat: bool, n_detect: int) -> bytes:
+def inject_params(body: Any, is_chat: bool, n_detect: int, legacy: bool = True) -> bytes:
     """强制注入检测所需参数，返回新 body 字节。
 
-    chat：logprobs=True、top_logprobs=max(客户端,N)、return_tokens_as_token_ids=True
-    completions：logprobs=max(客户端,N)、return_tokens_as_token_ids=True
+    logprob 模式（top_logprobs 设置）：
+      chat：logprobs=True、top_logprobs=max(客户端,N)、return_tokens_as_token_ids=True
+      completions：logprobs=max(客户端,N)、return_tokens_as_token_ids=True
+    token 模式（默认，top_logprobs 未设置）：不注入任何 logprobs 参数。
+    两模式均注入 return_token_ids=True（获取采样 token 序列与 prompt_token_ids，引擎零开销）。
 
     中间件不做客户端参数合法性判断：按规则注入后透传，接受 vLLM 原生结果。
     """
     nb = dict(body) if isinstance(body, dict) else {}
-    if is_chat:
-        client_top = body.get("top_logprobs") if isinstance(body, dict) else None
-        if client_top is not None:
-            nb["top_logprobs"] = max(client_top, n_detect)
+    if legacy:
+        if is_chat:
+            client_top = body.get("top_logprobs") if isinstance(body, dict) else None
+            if client_top is not None:
+                nb["top_logprobs"] = max(client_top, n_detect)
+            else:
+                nb["top_logprobs"] = n_detect
+            nb["logprobs"] = True
         else:
-            nb["top_logprobs"] = n_detect
-        nb["logprobs"] = True
-    else:
-        client_logp = body.get("logprobs") if isinstance(body, dict) else None
-        if client_logp is not None:
-            nb["logprobs"] = max(client_logp, n_detect)
-        else:
-            nb["logprobs"] = n_detect
-    nb["return_tokens_as_token_ids"] = True
+            client_logp = body.get("logprobs") if isinstance(body, dict) else None
+            if client_logp is not None:
+                nb["logprobs"] = max(client_logp, n_detect)
+            else:
+                nb["logprobs"] = n_detect
+        nb["return_tokens_as_token_ids"] = True
+    nb["return_token_ids"] = True
     return json.dumps(nb, ensure_ascii=False).encode("utf-8")
 
 
@@ -148,6 +156,10 @@ def _token_text(
        topk + 未设 return_tokens_as_token_ids + resolver 不可用，保证 topk logprob 数据不丢失）；
        否则 None。
     """
+    # 非 "token_id:" 前缀的字符串本身就是文本 token（token 模式下客户端自带 logprobs
+    # 未注入 rtati，引擎返回 detokenize 后的文本）→ 原样保留，不做 id 解析（Class B 原样）。
+    if isinstance(token_id_value, str) and not token_id_value.startswith(TOKEN_ID_PREFIX):
+        return token_id_value
     if resolver is not None:
         tid = parse_token_id(token_id_value)
         if tid >= 0:
@@ -332,6 +344,39 @@ def extract_completions_text_tokenids(data: Any) -> List[List[int]]:
     return results
 
 
+def extract_chat_token_ids(data: Any) -> List[List[int]]:
+    """chat 非流式 per-choice 采样 token_ids（choices[i].token_ids，注入 return_token_ids 后返回）。"""
+    out: List[List[int]] = []
+    for c in (data.get("choices") if isinstance(data, dict) else None) or []:
+        tids = c.get("token_ids") if isinstance(c, dict) else None
+        out.append([int(x) for x in tids] if isinstance(tids, list) else [])
+    return out
+
+
+def extract_chat_prompt_tokenids(data: Any) -> List[int]:
+    """chat 非流式 prompt_token_ids（响应顶层；未请求时为空）。"""
+    pti = data.get("prompt_token_ids") if isinstance(data, dict) else None
+    return [int(x) for x in pti] if isinstance(pti, list) else []
+
+
+def extract_completions_token_ids(data: Any) -> List[List[int]]:
+    """completions 非流式 per-choice 采样 token_ids（choices[i].token_ids）。"""
+    out: List[List[int]] = []
+    for c in (data.get("choices") if isinstance(data, dict) else None) or []:
+        tids = c.get("token_ids") if isinstance(c, dict) else None
+        out.append([int(x) for x in tids] if isinstance(tids, list) else [])
+    return out
+
+
+def extract_completions_prompt_tokenids(data: Any) -> List[int]:
+    """completions 非流式 prompt_token_ids（在 choices[i] 内，各 choice 相同，取首个非空）。"""
+    for c in (data.get("choices") if isinstance(data, dict) else None) or []:
+        pti = c.get("prompt_token_ids") if isinstance(c, dict) else None
+        if isinstance(pti, list):
+            return [int(x) for x in pti]
+    return []
+
+
 def extract_reasoning_field(obj: Any) -> Optional[str]:
     """读取思维链字段（双键兼容）：新版 vLLM `reasoning` 优先，回退旧版 `reasoning_content`。
 
@@ -380,6 +425,13 @@ def strip_chat_response(
     choices = data.get("choices")
     if not isinstance(choices, list):
         return
+    # 注入的 token_ids / prompt_token_ids 剥离（客户端未索取时置 None，与原生响应形态一致）
+    if not orig.return_token_ids:
+        if "prompt_token_ids" in data:
+            data["prompt_token_ids"] = None
+        for choice in choices:
+            if isinstance(choice, dict) and "token_ids" in choice:
+                choice["token_ids"] = None
     # §4.7 降级例外：客户端请求 topk + 未设 rtati + resolver 不可用 → 三层兜底落 token_id:NNN
     fallback_to_id = (
         not orig.return_tokens_as_token_ids
@@ -452,6 +504,14 @@ def strip_completions_response(
     choices = data.get("choices")
     if not isinstance(choices, list):
         return
+    # 注入的 token_ids / prompt_token_ids 剥离（completions：两字段均在 choices[i] 内）
+    if not orig.return_token_ids:
+        for choice in choices:
+            if isinstance(choice, dict):
+                if "token_ids" in choice:
+                    choice["token_ids"] = None
+                if "prompt_token_ids" in choice:
+                    choice["prompt_token_ids"] = None
     # §4.7 降级例外：completions 客户端请求 topk(logprobs>0) + 未设 rtati + resolver 不可用
     fallback_to_id = (
         not orig.return_tokens_as_token_ids
@@ -517,8 +577,7 @@ class SSEStreamProcessor:
         self._n_detect = n_detect
         self._resolver = resolver
         self._buffer = bytearray()
-        # chat 累积：choice_index -> list[{"token": ..., "tps": [(token, logprob), ...]}]
-        # （轻量标量结构，strip 原位改写与检测数据天然解耦，替代 deepcopy）
+        # chat 累积：choice_index -> list[logprobs content entry]（deepcopy，与 strip 原位改写解耦）
         self._chat_acc: Dict[int, List[Dict[str, Any]]] = {}
         # completions 累积：choice_index -> {tokens, token_logprobs, top_logprobs}
         self._comp_acc: Dict[int, Dict[str, List[Any]]] = {}
@@ -526,6 +585,12 @@ class SSEStreamProcessor:
         self._text_acc: Dict[int, str] = {}
         # 思维链文本累积（choice_index -> 拼接后的思维链文本），仅 chat thinking model
         self._reasoning_acc: Dict[int, str] = {}
+        # 采样 token_ids 累积（choice_index -> list[int]，流式逐 chunk delta 拼接；token 模式检测输入）
+        self._token_ids_acc: Dict[int, List[int]] = {}
+        # prompt_token_ids（chat 首块顶层 / completions 首块 choice 内；落盘留档）
+        self._prompt_tokenids: List[int] = []
+        # 响应是否携带过 token_ids 字段（区分"缺失"与"空生成"）
+        self._token_ids_seen = False
 
     # ---- 转发接口 ---- #
     def feed(self, chunk: bytes) -> bytes:
@@ -624,6 +689,18 @@ class SSEStreamProcessor:
                 c = choice.get("text")
                 if isinstance(c, str):
                     self._text_acc[cidx] = self._text_acc.get(cidx, "") + c
+            # 采样 token_ids delta 累积（return_token_ids 注入后逐 chunk 返回本步采样 token）
+            tids = choice.get("token_ids")
+            if isinstance(tids, list):
+                self._token_ids_seen = True
+                self._token_ids_acc.setdefault(cidx, []).extend(
+                    int(x) for x in tids if isinstance(x, (int, float)) and not isinstance(x, bool)
+                )
+            # prompt_token_ids：chat 首块顶层 / completions 首块 choice 内
+            if not self._prompt_tokenids:
+                pti = parsed.get("prompt_token_ids") if self._is_chat else choice.get("prompt_token_ids")
+                if isinstance(pti, list):
+                    self._prompt_tokenids = [int(x) for x in pti if isinstance(x, (int, float)) and not isinstance(x, bool)]
             lp = choice.get("logprobs")
             if lp is None:
                 continue
@@ -634,25 +711,9 @@ class SSEStreamProcessor:
                     # latest-longest-wins 防御（累积式）
                     if acc and content and _entry_token(content[0]) == _entry_token(acc[0]) and len(content) > len(acc):
                         acc.clear()
-                    # 轻量标量累积：仅拷贝检测所需字段（token / per-tp (token, logprob)），
-                    # 不做 copy.deepcopy（64k×21 次/请求）——后续 strip 原位改写 parsed
-                    # 的 entry["token"]/["bytes"]/tp["token"]/["bytes"]，标量副本天然解耦。
-                    acc.extend(
-                        {
-                            "token": e.get("token"),
-                            "tps": [
-                                (tp.get("token"), tp.get("logprob"))
-                                for tp in (
-                                    e["top_logprobs"]
-                                    if isinstance(e.get("top_logprobs"), list)
-                                    else []
-                                )
-                                if isinstance(tp, dict)
-                            ],
-                        }
-                        for e in content
-                        if isinstance(e, dict)
-                    )
+                    for e in content:
+                        if isinstance(e, dict):
+                            acc.append(copy.deepcopy(e))
             else:
                 toks = lp.get("tokens")
                 tl = lp.get("token_logprobs")
@@ -688,13 +749,18 @@ class SSEStreamProcessor:
             )
 
     # ---- 检测数据 ---- #
+    def _choice_keys(self) -> List[int]:
+        """全部已见 choice index 升序（文本/token_ids/logprobs 累积键的并集，保证各 getter 对齐）。"""
+        keys = set(self._text_acc) | set(self._token_ids_acc)
+        if self._is_chat:
+            keys |= set(self._chat_acc)
+        else:
+            keys |= set(self._comp_acc)
+        return sorted(keys)
+
     def get_choice_texts(self) -> List[Optional[str]]:
         """返回 per-choice 输出文本，按 choice index 升序（与 get_detection_data 对齐）。"""
-        if self._is_chat:
-            keys = sorted(self._chat_acc.keys())
-        else:
-            keys = sorted(self._comp_acc.keys())
-        return [self._text_acc.get(ci) for ci in keys]
+        return [self._text_acc.get(ci) for ci in self._choice_keys()]
 
     def get_choice_text_tokenids(self) -> List[List[int]]:
         """返回 per-choice 实际生成 token_id 序列（与 get_detection_data 对齐）。
@@ -720,13 +786,21 @@ class SSEStreamProcessor:
                 results.append([parse_token_id(t) for t in tokens])
         return results
 
+    def get_choice_token_ids(self) -> List[List[int]]:
+        """返回 per-choice 采样 token_ids 序列（流式 delta 累积结果；与 get_choice_texts 对齐）。"""
+        return [list(self._token_ids_acc.get(ci, [])) for ci in self._choice_keys()]
+
+    def get_prompt_tokenids(self) -> List[int]:
+        """返回 prompt_token_ids（流式首块捕获；未捕获为空）。"""
+        return list(self._prompt_tokenids)
+
+    def token_ids_seen(self) -> bool:
+        """响应是否出现过 token_ids 字段（区分"缺失"与"空生成"）。"""
+        return self._token_ids_seen
+
     def get_choice_reasoning_contents(self) -> List[Optional[str]]:
         """返回 per-choice 思维链文本（仅 chat；completions 返回 None 列表）。"""
-        if self._is_chat:
-            keys = sorted(self._chat_acc.keys())
-        else:
-            keys = sorted(self._comp_acc.keys())
-        return [self._reasoning_acc.get(ci) for ci in keys]
+        return [self._reasoning_acc.get(ci) for ci in self._choice_keys()]
 
     def get_detection_data(
         self,
@@ -739,16 +813,17 @@ class SSEStreamProcessor:
                 lp_list: List[List[float]] = []
                 tid_list: List[List[int]] = []
                 for entry in content:
-                    # 轻量累积结构：{"token": ..., "tps": [(token, logprob), ...]}
-                    tps = entry.get("tps") if isinstance(entry, dict) else None
+                    d: Dict[int, float] = {}
+                    tps = entry.get("top_logprobs") if isinstance(entry, dict) else None
                     if not isinstance(tps, list):
                         tps = []
-                    d: Dict[int, float] = {}
-                    for tok, lprob in tps:
-                        tid = parse_token_id(tok)
+                    for tp in tps:
+                        if not isinstance(tp, dict):
+                            continue
+                        tid = parse_token_id(tp.get("token"))
                         if tid >= 0:
                             try:
-                                d[tid] = float(lprob)
+                                d[tid] = float(tp.get("logprob"))
                             except (TypeError, ValueError):
                                 pass
                     lps, tids = _truncate_topk(d, self._n_detect)

@@ -23,11 +23,16 @@ def _make_mw(fake_app, **cfg):
             os.environ["VLLM_ANOMALY_ENABLED"] = old
     mw.config = PluginConfig(
         enabled=cfg.get("enabled", True),
+        algorithm=cfg.get("algorithm", "logprob"),
         top_logprobs=cfg.get("top_logprobs", 20),
         monitor_rate=cfg.get("monitor_rate", 1.0),
         config_path=cfg.get("config_path", "/anomaly/config"),
     )
     mw._monitor_rate = mw.config.monitor_rate
+    mw._legacy = mw.config.algorithm == "logprob"
+    mw._legacy_n_detect = (
+        mw.config.top_logprobs if mw.config.top_logprobs is not None else 20
+    )
     mw.metrics.set_monitor_rate(mw._monitor_rate)
     return mw
 
@@ -99,7 +104,7 @@ async def test_post_update_valid():
     sent = await _drive(mw, "POST", "/anomaly/config", body=body)
     assert sent[0]["status"] == 200
     resp = json.loads(sent[1]["body"])
-    assert resp == {"monitor_rate": 0.3, "capture": "unchanged"}
+    assert resp == {"monitor_rate": 0.3}
     assert mw._monitor_rate == 0.3
     # gauge 也更新
     text = mw.metrics.render_metrics().decode()
@@ -150,7 +155,7 @@ async def test_post_missing_field():
     sent = await _drive(mw, "POST", "/anomaly/config", body=body)
     assert sent[0]["status"] == 400
     assert json.loads(sent[1]["body"])["error"] == (
-        "missing 'monitor_rate' or 'capture_enabled' field"
+        "missing 'monitor_rate' field"
     )
     assert mw._monitor_rate == 0.5
 

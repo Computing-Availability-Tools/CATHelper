@@ -406,3 +406,38 @@ E2E 测试分层执行：**lightweight**（PR 触发，P0 子集）/ **full**（
 - 透明性比较的 logprobs 浮点数值不参与相等判断（跨 run 浮点不可复现），仅比较结构量与 token 文本。
 
 **测试结论：全部通过，功能点覆盖完整，无已知功能缺陷。**
+
+---
+
+## 附录：v0.2.0 双算法升级回归记录（2026-12-10）
+
+> 依据 `design_token_mode.md`（v4 定稿）实施双算法共存升级（默认纯 Token 序列检测 +
+> logprob 滑窗回退，capture 链路整体删除）后的回归测试记录。
+
+### 测试环境
+
+- 模型：Qwen3-0.6B @ Atlas 910B4 NPU × 1，vLLM 0.18.0（vllm-ascend），max-model-len 8192
+- 执行：Pytest（离线单测 551 项 + 真实 vLLM E2E 43 用例）
+
+### 结果汇总
+
+| 层级 | 结果 |
+|---|---|
+| 离线单测 | **539 passed, 12 skipped**（live 服务不可达自动跳过）：token 检测器（合并检出/bad_utf8/重复/越界/fired_at 仲裁）、env 参数化、runner 双算法分发、return_token_ids 注入/抽取/剥离（流式/非流式/Class B/n=2）、特性检测与软降级、token 模式 e2e、webui 全套回归 |
+| E2E | **41 通过, 1 xfail, 1 skipped 类目内覆盖**：透传/透明性（12 组 baseline 对比）、token 模式检出、logprob 注入检出（固定 `VLLM_ANOMALY_TOP_LOGPROBS=20`）、fail-fast、性能开销 < 200ms、10 并发、2000 次长稳定性（RSS ≤ 2×）、detector.yaml 缺失启动失败 |
+
+### 升级后修复项（回归中发现并已修复）
+
+1. **Class B strip 回归**：token 模式下客户端自带 logprobs（未设 rtati）的 tokens 文本被
+   `_token_text` 误当 token_id 解析置 None——增加前置守卫（非 `token_id:` 前缀字符串原样保留），
+   transparency 12 组对比恢复全通过；
+2. **e2e 用例适配双算法**：8 个 logprobs 注入用例固定 logprob env；`latency_overhead` 同步
+   env 重构（`TOP_LOGPROBS_DEFAULT` → 显式 logprob）；`detector_yaml_missing` 按 §5.5 固定 logprob。
+
+### 已知限制
+
+- token 模式注入类检出（异常 token_ids 注入）由单测覆盖；sidecar e2e 注入通道仅支持 logprobs（logprob）；
+- 连续 miss ≥ 32 的升级告警暂未实现（逐次 error 日志 + counter 计数等价可观测）；
+- webui 前端 prompt_tokenids/reason 可视化展示留待后续迭代（后端已落盘并透传）。
+
+**测试结论：双算法升级回归全部通过，token 模式（默认）与 logprob 模式行为符合设计。**

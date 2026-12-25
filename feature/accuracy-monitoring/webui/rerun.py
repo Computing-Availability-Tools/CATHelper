@@ -471,6 +471,34 @@ class ModelRerunner:
             return first[1], first[0], False
         return None, "", None
 
+    def detect_token(self, seq: List[int], online_ill: int) -> Tuple[Optional[_StubResult], str, Optional[bool]]:
+        """token 模式重跑：TokenILLDetector 整条采样序列检测（与线上一致优先）。
+
+        需要 models.tokenizer_path（词表 bundle 由 tokenizer 构建）；不可用返回
+        (None, "", None) 由调用方走启发式兜底。
+        """
+        self.ensure_loaded()
+        if np is None or not seq:
+            return None, "", None
+        tok_path = self._cfg.tokenizer_path
+        if not tok_path:
+            return None, "", None
+        try:
+            from anomaly_middleware.token_detector import TokenILLDetector
+
+            det = TokenILLDetector(str(tok_path))
+            r = det.detector([int(x) for x in seq])
+            res = _StubResult(
+                bool(getattr(r, "is_ill", False)),
+                int(getattr(r, "ill_type", 0)),
+                list(getattr(r, "hits", []) or []),
+                list(getattr(r, "windows", []) or []),
+            )
+            return res, "token", res.ill_type == online_ill
+        except Exception as exc:
+            logger.warning("模型 %s token 检测器重跑失败: %s", self.model, exc)
+            return None, "", None
+
     def resolver(self) -> Optional[TokenTextResolver]:
         self.ensure_loaded()
         return self._resolver
@@ -524,8 +552,50 @@ class RerunManager:
             return r
 
     # ------------------------------------------------------------------ #
-    # 主入口：重跑一条旧记录 → localization 块（失败/无位置产出返回 None）
+    # 主入口：locations 对齐（新记录，无需重算）与重跑（旧记录降级）
     # ------------------------------------------------------------------ #
+
+    def align_from_locations(self, record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """新记录：pkl 已含 ``locations``（命中点字符区间 spans + align 元数据）
+        → 纯组装 localization 形态，**零重算、零 tokenizer 依赖**。
+
+        中间件落盘时已完成 token→字符对齐（含 thinking 双文本分段），spans 为
+        流内坐标（前端按 text_answer_offset 补偿）；本方法仅按前端契约组装。
+        组装结果与 build_localization 产物同形（前端零改动），source="record"
+        区分重跑（source="rerun"）。spans 为空 / 缺失 → 返回 None（降级 rerun）。
+        """
+        if not isinstance(record, dict):
+            return None
+        locs = record.get("locations")
+        if not isinstance(locs, dict):
+            return None
+        ill = ILL_NAME_TO_INT.get(str(record.get("ill_type") or ""))
+        if ill is None or ill == 4:  # NaN 值级判定，无文本位置
+            return None
+        spans = locs.get("spans") or {}
+        text_spans = list(spans.get("text") or [])
+        reasoning_spans = list(spans.get("reasoning") or [])
+        if not text_spans and not reasoning_spans:
+            return None
+        align = locs.get("align") or {}
+        loc = {
+            "detector_ver": 2,
+            "sequence_ref": "text_tokenid",
+            "hits": list(locs.get("hits") or []),
+            "windows": list(locs.get("windows") or []),
+            "char_offsets": None,       # 全量对齐表不再落盘（前端消费 spans）
+            "align_text": None,
+            "text_spans": text_spans or None,
+            "reasoning_spans": reasoning_spans or None,
+            "reasoning_end": align.get("reasoning_end"),
+            "text_answer_offset": align.get("text_answer_offset") or 0,
+            "aligned_text": bool(align.get("aligned_text")),
+            "aligned_reasoning": bool(align.get("aligned_reasoning")),
+            "align_mode": align.get("align_mode") or "exact",
+            "reasoning_text": align.get("reasoning_text"),
+            "source": "record",
+        }
+        return loc
     def rerun_localization(self, record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """对一条无 localization 的详情记录离线重跑定位。
 
@@ -552,7 +622,18 @@ class RerunManager:
         mode = ""
         consistent: Optional[bool] = None
 
-        if lp is not None:
+        algo = str(record.get("algo") or "")
+        if algo == "token":
+            # token 模式：无 logprobs，检测输入 = 采样序列（与线上同源）
+            if seq:
+                res, mode, consistent = runner.detect_token(seq, ill)
+                if res is not None:
+                    hits, windows = list(res.hits), list(res.windows)
+                else:
+                    notes.append("token 检测器重跑不可用（需 models.tokenizer_path）")
+            else:
+                notes.append("token 序列缺失，检测器重跑不可用")
+        elif lp is not None:
             res, mode, consistent = runner.detect(lp, ti, ill)
             if res is not None:
                 hits, windows = list(res.hits), list(res.windows)

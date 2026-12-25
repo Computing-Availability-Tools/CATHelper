@@ -28,12 +28,17 @@ def _make_mw(fake_app, store=None, **cfg):
             os.environ["VLLM_ANOMALY_ENABLED"] = old
     mw.config = PluginConfig(
         enabled=cfg.get("enabled", True),
+        algorithm=cfg.get("algorithm", "logprob"),
         top_logprobs=cfg.get("top_logprobs", 20),
         monitor_rate=cfg.get("monitor_rate", 1.0),
         config_path=cfg.get("config_path", "/anomaly/config"),
         anomalies_path=cfg.get("anomalies_path", "/anomaly/anomalies"),
     )
     mw._monitor_rate = mw.config.monitor_rate
+    mw._legacy = mw.config.algorithm == "logprob"
+    mw._legacy_n_detect = (
+        mw.config.top_logprobs if mw.config.top_logprobs is not None else 20
+    )
     mw.metrics.set_monitor_rate(mw._monitor_rate)
     mw._anomaly_store = store
     return mw

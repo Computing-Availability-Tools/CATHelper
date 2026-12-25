@@ -11,7 +11,8 @@ def custom_service(vllm_service_factory, model_yaml):
         {
             "model": model_yaml,
             "middleware": True,
-            "env": {"VLLM_ANOMALY_MONITOR_RATE": "1.0"},
+            # 注入检出依赖 logprobs 链路 → 固定 legacy 模式
+            "env": {"VLLM_ANOMALY_MONITOR_RATE": "1.0", "VLLM_ANOMALY_TOP_LOGPROBS": "20"},
             "with_injector": True,
         }
     )

@@ -189,6 +189,39 @@ def vllm_service_b(vllm_service_factory, model_yaml):
 
 
 @pytest.fixture
+def vllm_service_legacy(vllm_service_factory, model_yaml):
+    """legacy 算法服务（VLLM_ANOMALY_TOP_LOGPROBS=20）。
+
+    注入类用例依赖 logprobs 检测链路（sidecar 注入异常 logprobs 矩阵），
+    仅在 legacy 模式下生效；token 模式检测输入为 token_ids，不消费 logprobs。
+    """
+    return vllm_service_factory(
+        {
+            "model": model_yaml,
+            "middleware": True,
+            "env": {"VLLM_ANOMALY_TOP_LOGPROBS": "20"},
+            "with_injector": True,
+        }
+    )
+
+
+@pytest.fixture
+async def legacy_http(vllm_service_legacy, served_name):
+    from .client.http_client import HttpClient
+
+    client = HttpClient(vllm_service_legacy.url, served_name)
+    yield client
+    await client.aclose()
+
+
+@pytest.fixture
+def legacy_metrics(vllm_service_legacy):
+    from .metrics.prometheus_client import PrometheusClient
+
+    return PrometheusClient(f"{vllm_service_legacy.url}/anomaly/metrics")
+
+
+@pytest.fixture
 def vllm_service_no_mw(vllm_service_factory, model_yaml):
     return vllm_service_factory(
         {"model": model_yaml, "middleware": False, "env": {}, "with_injector": False}

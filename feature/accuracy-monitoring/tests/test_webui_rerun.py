@@ -39,7 +39,7 @@ def make_record(**over):
         "id": 1, "ts": 1.0, "ill_type": "repetition", "model": "m1",
         "prompt": "p", "text": "abcabc", "reasoning_content": None,
         "topk_logprobs": None, "tokens_ids": None, "text_tokenid": None,
-        "localization": None,
+        "localization": None, "locations": None, "algo": "logprob",
     }
     rec.update(over)
     return rec
@@ -496,3 +496,81 @@ async def test_fetch_anomaly_detail_with_data_new_record_skips_refetch():
     assert detail["localization"] == {"detector_ver": 2}
     assert "topk_logprobs" not in detail
     assert len(coll._client.urls) == 1  # 新版记录带定位 → 不追加 include 拉取
+
+
+# --------------------------------------------------------------------------- #
+# locations 直接对齐（新记录，不重算）与 token 分发重跑
+# --------------------------------------------------------------------------- #
+
+def test_align_from_locations_assembles_localization():
+    """新记录：locations（spans + align）→ 纯组装 localization，零 tokenizer/零重算。"""
+    mgr = RerunManager({})
+    rec = make_record(
+        ill_type="rare_character", algo="token",
+        text="abcdef",
+        text_tokenid=[10, 11, 12, 13, 14, 15],
+        locations={
+            "hits": [{"idx": 2, "token_id": 12, "rule": "bad_utf8",
+                      "title": "token_id=12 · rule=bad_utf8"}],
+            "windows": [],
+            "spans": {"text": [{"start": 2, "end": 3, "kind": "hit", "ref": 2, "title": "t"}],
+                      "reasoning": []},
+            "align": {"reasoning_end": None, "text_answer_offset": 0,
+                      "align_mode": "exact", "aligned_text": True,
+                      "aligned_reasoning": False, "reasoning_text": None},
+        },
+    )
+    loc = mgr.align_from_locations(rec)
+    assert loc is not None
+    assert loc.get("source") == "record"
+    assert loc["text_spans"] == [{"start": 2, "end": 3, "kind": "hit", "ref": 2, "title": "t"}]
+    assert loc["reasoning_spans"] is None  # 空 → None（与 build_localization 产物口径一致）
+    assert loc["hits"][0]["idx"] == 2
+    assert loc["align_mode"] == "exact"
+    # 前端兼容字段（全量对齐表已不落盘）
+    assert loc["char_offsets"] is None and loc["align_text"] is None
+
+
+def test_align_from_locations_none_cases():
+    """locations 缺失/NaN/spans 空 → None（降级 rerun 或跳过）。"""
+    mgr = RerunManager({})
+    assert mgr.align_from_locations(make_record()) is None  # 无 locations
+    rec = make_record(ill_type="nan_value", locations={"hits": [], "windows": [],
+                                                       "spans": {"text": [], "reasoning": []}, "align": {}})
+    assert mgr.align_from_locations(rec) is None  # NaN 无位置
+    rec = make_record(locations={"hits": [], "windows": [],
+                                 "spans": {"text": [], "reasoning": []}, "align": {}})
+    assert mgr.align_from_locations(rec) is None  # spans 空 → 降级 rerun
+
+
+def test_rerun_token_algo_dispatch(monkeypatch):
+    """algo=token 且无 topk → 走 TokenILLDetector 重跑分发（stub detect_token）。"""
+    mgr = RerunManager({})
+    calls = {}
+
+    class _TokRes:
+        is_ill, ill_type = True, 3
+        hits = [{"idx": 0, "token_id": 1}]
+        windows = [{"start": 0, "end": 4, "kind": "repet"}]
+
+    class _Runner:
+        notes = lambda self: ["note-x"]
+        def detect_token(self, seq, ill):
+            calls["seq"] = list(seq)
+            calls["ill"] = ill
+            return _TokRes(), "token", True
+        def resolver(self):
+            return None
+
+    monkeypatch.setattr(mgr, "get", lambda model: _Runner())
+    rec = make_record(
+        ill_type="repetition", algo="token",
+        text_tokenid=[1, 2, 3, 4],
+        locations=None,
+    )
+    loc = mgr.rerun_localization(rec)
+    assert calls == {"seq": [1, 2, 3, 4], "ill": 3}
+    assert loc is not None
+    assert loc.get("rerun_mode") == "token"
+    assert loc.get("consistent") is True
+    assert loc["windows"] == [{"start": 0, "end": 4, "kind": "repet"}]

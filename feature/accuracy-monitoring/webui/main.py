@@ -173,6 +173,9 @@ def parse_anomaly_pickle(data: bytes) -> "tuple[List[Dict[str, Any]], int]":
             "text": rec.get("text"),
             "reasoning_content": rec.get("reasoning_content"),
         }
+        # 检出算法模式（"token" | "logprob"；旧版记录缺失 → logprob 口径）
+        algo = rec.get("algo")
+        item["algo"] = str(algo) if algo in ("token", "logprob") else "logprob"
         # 检出位置定位数据（新版 pkl 携带；旧版缺失 → 不带，前端降级展示）
         loc = rec.get("localization")
         if isinstance(loc, dict):
@@ -323,10 +326,12 @@ class AppContext:
     async def ensure_localization(
         self, instance: str, anomaly_id: int, detail: Dict[str, Any]
     ) -> Dict[str, Any]:
-        """详情无 localization 时按需重跑（线程池执行，单飞 + 失败负缓存）。
+        """详情定位补全（线程池执行，单飞 + 失败负缓存）。
 
-        - 重跑成功 → 写回详情 LRU 缓存并返回新 dict；
-        - 重跑失败/无位置产出 → 记入负缓存（首次点击后不再重试，重启后失效）。
+        - 新记录（含 token 级 ``locations``）→ 直接对齐文本区间，**不重算**；
+        - 旧记录（无 locations）→ 方案 B 离线重跑检测器（降级路径）；
+        - 成功 → 写回详情 LRU 缓存并返回新 dict；
+        - 失败/无位置产出 → 记入负缓存（首次点击后不再重试，重启后失效）。
         """
         if not isinstance(detail, dict) or detail.get("localization") is not None:
             return detail
@@ -335,11 +340,14 @@ class AppContext:
         key = (instance, int(anomaly_id))
         if key in self._rerun_failed:
             return detail
+        has_locations = bool(detail.get("locations"))
+        rerun_fn = (
+            self.rerun.align_from_locations if has_locations
+            else self.rerun.rerun_localization
+        )
         task = self._rerun_inflight.get(key)
         if task is None:
-            task = asyncio.create_task(
-                asyncio.to_thread(self.rerun.rerun_localization, detail)
-            )
+            task = asyncio.create_task(asyncio.to_thread(rerun_fn, detail))
             self._rerun_inflight[key] = task
         try:
             loc = await task
@@ -355,7 +363,7 @@ class AppContext:
             updated["localization"] = loc
             self.store.put_anomaly_detail(instance, anomaly_id, updated)
             logger.info(
-                "离线重跑定位完成 instance=%s id=%s mode=%s consistent=%s "
+                "详情定位完成 instance=%s id=%s mode=%s consistent=%s "
                 "sequence_ref=%s aligned_text=%s aligned_reasoning=%s "
                 "align_mode=%s note=[%s]",
                 instance, anomaly_id, loc.get("rerun_mode"), loc.get("consistent"),
@@ -466,6 +474,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 "ill_type": e.ill_type,
                 "choice_index": e.choice_index,
                 "source": getattr(e, "source", "live"),
+                "algo": getattr(e, "algo", "logprob"),
             }
             for e in c.store.recent_events(n)
         ]
@@ -533,6 +542,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 "ill_type": e.ill_type,
                 "choice_index": e.choice_index,
                 "source": getattr(e, "source", "live"),
+                "algo": getattr(e, "algo", "logprob"),
             }
             for e in c.store.events_for(name, n)
         ]

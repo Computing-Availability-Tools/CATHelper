@@ -17,6 +17,9 @@
   var ALERT_SEEN_KEY = 'webui_alert_seen_id';
 
   var ILL_TYPES = ['rare_character', 'garbled', 'repetition', 'nan_value'];
+  // 检测算法模式（"token" | "logprob"）；ill_type=1 文案按模式渲染
+  //（token=生僻字/乱码合并检出，logprob=仅生僻字）。随最新事件/记录的 algo 更新。
+  var CURRENT_ALGO = 'logprob';
   var ILL_LABELS = {
     rare_character: '生僻字',
     garbled: '乱码',
@@ -24,6 +27,16 @@
     nan_value: 'NaN 值',
     unknown: '未知',
   };
+  function setAlgo(algo) {
+    if (algo !== 'token' && algo !== 'logprob') return;
+    if (CURRENT_ALGO === algo) return;
+    CURRENT_ALGO = algo;
+    ILL_LABELS.rare_character = algo === 'token' ? '生僻字/乱码' : '生僻字';
+  }
+  function recordAlgo(algo) {
+    // 记录级算法模式优先（异常详情/表格按记录口径），其次跟随最新事件
+    if (algo === 'token' || algo === 'logprob') setAlgo(algo);
+  }
   var ILL_COLORS = {
     rare_character: '#5470c6',
     garbled: '#91cc75',
@@ -109,12 +122,15 @@
     return Number(n).toLocaleString('zh-CN');
   }
 
-  function illLabel(name) {
+  function illLabel(name, algo) {
+    if (name === 'rare_character' && algo) {
+      return algo === 'token' ? '生僻字/乱码' : '生僻字';
+    }
     return ILL_LABELS[name] || ILL_LABELS.unknown;
   }
 
-  function illTag(name) {
-    return '<span class="tag tag-' + (name || 'unknown') + '">' + illLabel(name) + '</span>';
+  function illTag(name, algo) {
+    return '<span class="tag tag-' + (name || 'unknown') + '">' + illLabel(name, algo) + '</span>';
   }
 
   function getToken() {
@@ -275,7 +291,7 @@
           return (
             '累计：' + d.value[1] + '<br>' +
             '模型：' + (d.model || '-') + '<br>' +
-            '检出类别：' + illLabel(d.ill_type) + tag + '<br>' +
+            '检出类别：' + illLabel(d.ill_type, d.algo) + tag + '<br>' +
             '检出时间：' + time
           );
         },
@@ -536,6 +552,7 @@
         value: [p.ts * 1000, p.cumulative],
         model: p.model,
         ill_type: p.ill_type,
+        algo: p.algo,
         instance: p.instance,
         source: p.source,
       };
@@ -589,7 +606,7 @@
       var tdLast = el('td');
       if (inst.last_event) {
         tdLast.innerHTML =
-          illTag(inst.last_event.ill_type) +
+          illTag(inst.last_event.ill_type, inst.last_event.algo) +
           ' <span class="muted">· ' + fmtTime(inst.last_event.ts) + '</span>';
       } else {
         tdLast.textContent = '—';
@@ -751,7 +768,8 @@
         var tr = el('tr', 'row-click');
         tr.appendChild(el('td', '', '#' + r.id));
         var tdType = el('td');
-        tdType.innerHTML = illTag(r.ill_type) +
+        recordAlgo(r.algo);
+        tdType.innerHTML = illTag(r.ill_type, r.algo) +
           (r.source === 'imported' ? ' <span class="tag tag-imported">导入</span>' : '');
         tr.appendChild(tdType);
         tr.appendChild(el('td', r.model ? '' : 'muted', r.model || '-'));
@@ -944,7 +962,7 @@
     meta.innerHTML = '';
     var items = [
       ['异常编号', '#' + d.id],
-      ['异常类型', illLabel(d.ill_type)],
+      ['异常类型', illLabel(d.ill_type, d.algo)],
       ['模型', d.model || '-'],
       ['检出时间', fmtFullTime(d.ts)],
     ];
@@ -971,7 +989,8 @@
     items.forEach(function (kv) {
       meta.appendChild(el('div', 'anomaly-meta-item', kv[0] + '：' + kv[1]));
     });
-    $('anomaly-ill-badge').innerHTML = illTag(d.ill_type);
+    recordAlgo(d.algo);
+    $('anomaly-ill-badge').innerHTML = illTag(d.ill_type, d.algo);
     fillAnomalySection('anomaly-prompt', promptToText(d.prompt), '（无 prompt 数据）');
 
     // 模型输出：思维链与正文合并到同一窗口（不区分区块），高亮区间按偏移平移。
@@ -1088,7 +1107,7 @@
     latestAlerts.forEach(function (a) {
       var item = el('div', 'alert-item');
       var top = el('div', 'alert-item-top');
-      var tag = el('span', 'tag tag-' + (a.ill_type || 'unknown'), illLabel(a.ill_type));
+      var tag = el('span', 'tag tag-' + (a.ill_type || 'unknown'), illLabel(a.ill_type, a.algo));
       top.appendChild(tag);
       top.appendChild(el('span', 'alert-item-rule', a.rule_name));
       top.appendChild(el('span', 'alert-item-count', 'x' + a.count));
@@ -1154,7 +1173,7 @@
       ' · ' +
       alert.instance +
       ' · ' +
-      illLabel(alert.ill_type) +
+      illLabel(alert.ill_type, alert.algo) +
       ' · 窗口计数 ' +
       alert.count +
       ' <span class="banner-hint">点击查看</span>';

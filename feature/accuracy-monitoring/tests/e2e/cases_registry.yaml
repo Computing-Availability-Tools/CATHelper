@@ -93,7 +93,7 @@ test_monitor_rate_passthrough:
   tiers: [full, nightly]
 
 test_monitor_rate_full_inject:
-  order: 61
+  order: 24.4
   tc_id: TC-013
   priority: P1
   tiers: [full, nightly]
@@ -212,13 +212,13 @@ test_repeat_request:
   tiers: [full, nightly]
 
 test_multi_choice_n3:
-  order: 42
+  order: 24.1
   tc_id: TC-034
   priority: P2
   tiers: [full, nightly]
 
 test_empty_data_boundary:
-  order: 43
+  order: 24.2
   tc_id: TC-035
   priority: P1
   tiers: [full, nightly]
@@ -236,7 +236,7 @@ test_topk_minimal:
   tiers: [full, nightly]
 
 test_inf_logprob_boundary:
-  order: 45
+  order: 24.3
   tc_id: TC-038
   priority: P1
   tiers: [full, nightly]

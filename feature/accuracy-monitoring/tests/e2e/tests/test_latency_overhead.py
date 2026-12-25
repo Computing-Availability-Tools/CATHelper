@@ -31,14 +31,13 @@ async def _measure_latency(client, n=10, **kw):
 @pytest.mark.P2
 @pytest.mark.nightly
 async def test_latency_overhead(vllm_service_factory, model_yaml, served_name):
+    # legacy 模式专属用例（logprobs 注入链路开销）：VLLM_ANOMALY_TOP_LOGPROBS 强制 legacy。
     # 基线请求须带上中间件强制注入的采集参数（logprobs / top_logprobs / rtati）。
     # 检测依赖这些参数，其引擎侧计算开销（全词表 top-k softmax，Ascend 上数百 ms）
     # 属于功能固有成本，不应计入"中间件开销"。
-    from anomaly_middleware.env import TOP_LOGPROBS_DEFAULT
-
     injected = {
         "logprobs": True,
-        "top_logprobs": TOP_LOGPROBS_DEFAULT,
+        "top_logprobs": 20,
         "return_tokens_as_token_ids": True,
     }
 
@@ -48,7 +47,12 @@ async def test_latency_overhead(vllm_service_factory, model_yaml, served_name):
     baseline = await _measure_latency(_make_client(no_mw, served_name), n=10, **injected)
 
     mw = vllm_service_factory(
-        {"model": model_yaml, "middleware": True, "env": {}, "with_injector": True}
+        {
+            "model": model_yaml,
+            "middleware": True,
+            "env": {"VLLM_ANOMALY_TOP_LOGPROBS": "20"},
+            "with_injector": True,
+        }
     )
     with_mw = await _measure_latency(_make_client(mw, served_name), n=10)
 

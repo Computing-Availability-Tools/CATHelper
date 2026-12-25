@@ -11,33 +11,33 @@ pytestmark = pytest.mark.asyncio
 @pytest.mark.nightly
 @pytest.mark.inject
 async def test_inject_repetition(
-    vllm_service_b, http_client, metrics_client, served_name, injector, anomaly_data
+    vllm_service_legacy, legacy_http, legacy_metrics, served_name, injector, anomaly_data
 ):
     if not injector.health_check():
         pytest.skip("injector not available")
 
     injector.set_override("run_async", anomaly_data["repetition"], count=1)
 
-    before = metrics_client.get_counter("vllm_anomaly_requests_total")
-    before_detected = metrics_client.get_counter(
+    before = legacy_metrics.get_counter("vllm_anomaly_requests_total")
+    before_detected = legacy_metrics.get_counter(
         f'vllm_anomaly_detected_total{{ill_type="3",model="{served_name}"}}'
     )
 
-    resp = await http_client.chat(
+    resp = await legacy_http.chat(
         messages=[{"role": "user", "content": "Hello"}], max_tokens=32
     )
     assert resp.status_code == 200
 
-    metrics_client.wait_for(
+    legacy_metrics.wait_for(
         f'vllm_anomaly_detected_total{{ill_type="3",model="{served_name}"}}',
         lambda v: v - before_detected >= 1,
         timeout=10.0,
     )
 
-    after = metrics_client.get_counter("vllm_anomaly_requests_total")
+    after = legacy_metrics.get_counter("vllm_anomaly_requests_total")
     assert after - before == 1
 
-    gauge = metrics_client.get_gauge(
+    gauge = legacy_metrics.get_gauge(
         f'vllm_anomaly_last_repetition{{model="{served_name}"}}'
     )
     assert gauge == 1

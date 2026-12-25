@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import dataclass
 from typing import Any, List, Optional, Tuple
@@ -154,11 +155,29 @@ def _scan_hf_cache_candidates(hint: str) -> List[str]:
     return candidates
 
 
-def acquire_tokenizer_sync(explicit: Optional[str] = None) -> Any:
-    """返回 tokenizer 对象。启动期同步调用。
+def resolve_local_source(source: str) -> Optional[str]:
+    """把 tokenizer 来源解析为本地路径（目录/文件原样返回；HF repo_id 经 snapshot 解析）。
+
+    解析失败（非本地路径且缓存未命中）返回 None。
+    """
+    expanded = os.path.expanduser(source)
+    if os.path.isdir(expanded) or os.path.isfile(expanded):
+        return expanded
+    try:
+        from huggingface_hub import snapshot_download
+
+        return snapshot_download(expanded, local_files_only=True)
+    except Exception as exc:
+        logger.info("snapshot_download(%r) 失败: %s", expanded, exc)
+        return None
+
+
+def acquire_tokenizer_with_source(explicit: Optional[str] = None) -> Tuple[Any, Optional[str]]:
+    """返回 (tokenizer 对象, 成功加载的本地源路径)。启动期同步调用。
 
     优先级：explicit(env) → --tokenizer(argv) → --model(argv) → HF 缓存扫描
     → 全部失败 raise（提示设置 VLLM_ANOMALY_TOKENIZER_MODEL）。
+    源路径供 token 模式词表构建使用（repo_id → 本地快照路径解析）。
     """
     candidates: List[Tuple[str, str]] = []
 
@@ -182,7 +201,8 @@ def acquire_tokenizer_sync(explicit: Optional[str] = None) -> Any:
         seen.add(path)
         try:
             logger.info("尝试加载 tokenizer (%s): %r", label, path)
-            return _from_pretrained(path, local_files_only=True)
+            tok = _from_pretrained(path, local_files_only=True)
+            return tok, (resolve_local_source(path) or path)
         except Exception as exc:
             logger.info("from_pretrained(%s %r) 失败: %s", label, path, exc)
 
@@ -199,7 +219,8 @@ def acquire_tokenizer_sync(explicit: Optional[str] = None) -> Any:
             seen.add(repo_id)
             logger.info("cache scan: %r -> %r", hint, repo_id)
             try:
-                return _from_pretrained(repo_id, local_files_only=True)
+                tok = _from_pretrained(repo_id, local_files_only=True)
+                return tok, (resolve_local_source(repo_id) or repo_id)
             except Exception as exc:
                 logger.warning("from_pretrained(cache %r) 失败: %s", repo_id, exc)
 
@@ -209,6 +230,12 @@ def acquire_tokenizer_sync(explicit: Optional[str] = None) -> Any:
         "`vllm serve <model>` 的实际值"
         "（或 `--tokenizer` 的值，如使用独立 tokenizer）。"
     )
+
+
+def acquire_tokenizer_sync(explicit: Optional[str] = None) -> Any:
+    """返回 tokenizer 对象（acquire_tokenizer_with_source 的便捷封装）。"""
+    tok, _ = acquire_tokenizer_with_source(explicit)
+    return tok
 
 
 class TokenTextResolver:

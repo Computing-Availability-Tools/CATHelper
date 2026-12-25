@@ -299,7 +299,7 @@ async def test_schedule_detection_text_tokenid_defaults_empty(tmp_path):
     assert data[1]["reasoning_content"] is None
 
 
-# --------------------------- localization 落盘（design_anomaly_localization.md） --------------------------- #
+# --------------------------- locations 落盘（token 级异常位置，两算法同构） --------------------------- #
 class _FakeResolver:
     def __init__(self, mapping):
         self._m = mapping
@@ -316,15 +316,14 @@ def _detection_result(ill_type, hits=None, windows=None):
     )
 
 
-async def test_schedule_detection_saves_localization_with_resolver(tmp_path):
-    """DetectionResult + resolver：record 携带完整 localization（字符对齐 + 区间）。"""
+async def test_schedule_detection_saves_locations_with_hits(tmp_path):
+    """DetectionResult + resolver：locations 含 token 级事实 + 命中点字符区间。"""
     fp = tmp_path / "anom.pkl"
     store = AnomalyStore(save_path=str(fp))
     metrics = Metrics()
-    runner = _FakeRunner([_detection_result(1, hits=[{"idx": 2, "token_id": 30, "logp_top1": -8.2}])])
+    runner = _FakeRunner([_detection_result(1, hits=[{"idx": 2, "token_id": 30, "rule": "bad_utf8"}])])
     lp = [np.array([[0.1], [0.2], [0.3]], dtype=np.float32)]
     tid = [np.array([[10], [20], [30]], dtype=np.int32)]
-    resolver = _FakeResolver({10: "你", 20: "好", 30: "鿊"})
     task = schedule_detection(
         runner, lp, tid,
         request_id="req-l1", model="m", metrics=metrics,
@@ -332,26 +331,52 @@ async def test_schedule_detection_saves_localization_with_resolver(tmp_path):
         anomaly_store=store, prompt="p", texts=["你好鿊"],
         text_tokenids=[[10, 20, 30]],
         reasoning_contents=[None],
-        resolver=resolver,
+        resolver=_FakeResolver({10: "你", 20: "好", 30: "鿊"}),
     )
     await task
     with open(fp, "rb") as f:
         data = pickle.load(f)
-    loc = data[1]["localization"]
-    assert loc["detector_ver"] == 2
-    assert loc["sequence_ref"] == "text_tokenid"
-    assert loc["char_offsets"] == [0, 1, 2]
-    assert loc["align_text"] == "你好鿊"
-    assert loc["aligned_text"] is True
-    assert loc["text_spans"][0]["start"] == 2
-    assert loc["hits"][0]["idx"] == 2
+    rec = data[1]
+    locs = rec["locations"]
+    assert locs["hits"][0]["idx"] == 2  # token 级事实原样
+    assert locs["spans"]["text"]  # resolver 可用 → 命中点字符区间（流内坐标）
+    assert locs["spans"]["text"][0]["kind"] == "hit"
+    assert locs["align"]["aligned_text"] is True
+    assert locs["align"]["text_answer_offset"] == 0
+    assert rec["algo"] == "logprob"  # mode 默认值
+    assert "localization" not in rec  # 不再落全量对齐表（char_offsets/align_text）
+    assert "fired_at" not in rec and "reason" not in rec
     # metrics / record 主字段不受影响
-    assert data[1]["ill_type"] == 1
-    assert data[1]["text"] == "你好鿊"
+    assert rec["ill_type"] == 1
+    assert rec["text"] == "你好鿊"
 
 
-async def test_schedule_detection_saves_localization_legacy_result(tmp_path):
-    """旧格式结果 [is_ill, ill_type]（测试/e2e 注入）：localization 降级块（无命中）。"""
+async def test_schedule_detection_locations_no_resolver(tmp_path):
+    """无 resolver：locations 保留 token 级事实，spans 空（降级）。"""
+    fp = tmp_path / "anom.pkl"
+    store = AnomalyStore(save_path=str(fp))
+    metrics = Metrics()
+    runner = _FakeRunner([_detection_result(1, hits=[{"idx": 2, "token_id": 30}])])
+    lp = [np.array([[0.1], [0.2], [0.3]], dtype=np.float32)]
+    tid = [np.array([[10], [20], [30]], dtype=np.int32)]
+    task = schedule_detection(
+        runner, lp, tid,
+        request_id="req-l1b", model="m", metrics=metrics,
+        pending_tasks=set(),
+        anomaly_store=store, prompt="p", texts=["你好鿊"],
+        text_tokenids=[[10, 20, 30]],
+        reasoning_contents=[None],
+    )
+    await task
+    with open(fp, "rb") as f:
+        data = pickle.load(f)
+    locs = data[1]["locations"]
+    assert locs["hits"][0]["idx"] == 2
+    assert locs["spans"] == {"text": [], "reasoning": []}  # 无对齐 → 空 spans（webui 走 rerun 降级）
+
+
+async def test_schedule_detection_saves_locations_legacy_list_result(tmp_path):
+    """旧格式结果 [is_ill, ill_type]（测试/e2e 注入）：locations 空（无位置产出）。"""
     fp = tmp_path / "anom.pkl"
     store = AnomalyStore(save_path=str(fp))
     metrics = Metrics()
@@ -370,14 +395,13 @@ async def test_schedule_detection_saves_localization_legacy_result(tmp_path):
     await task
     with open(fp, "rb") as f:
         data = pickle.load(f)
-    loc = data[1]["localization"]
-    assert loc["detector_ver"] == 2
-    assert loc["hits"] == [] and loc["windows"] == []
-    assert loc["char_offsets"] is None  # 无命中 → 不做字符对齐
+    locs = data[1]["locations"]
+    assert locs["hits"] == [] and locs["windows"] == []
+    assert locs["spans"] == {"text": [], "reasoning": []}
 
 
-async def test_schedule_detection_localization_nan_minimal(tmp_path):
-    """NaN：localization 最小契约（无位置）。"""
+async def test_schedule_detection_locations_nan_minimal(tmp_path):
+    """NaN：locations 最小契约（无位置）。"""
     fp = tmp_path / "anom.pkl"
     store = AnomalyStore(save_path=str(fp))
     metrics = Metrics()
@@ -396,13 +420,13 @@ async def test_schedule_detection_localization_nan_minimal(tmp_path):
     await task
     with open(fp, "rb") as f:
         data = pickle.load(f)
-    loc = data[1]["localization"]
-    assert loc["hits"] == []
-    assert loc["char_offsets"] is None
+    locs = data[1]["locations"]
+    assert locs["hits"] == [] and locs["windows"] == []
+    assert locs["spans"] == {"text": [], "reasoning": []}
 
 
-async def test_schedule_detection_localization_windows(tmp_path):
-    """乱码窗口：windows 经 build_localization 清洗后入 record。"""
+async def test_schedule_detection_locations_windows(tmp_path):
+    """乱码窗口：windows 原样入 record.locations（对齐在 webui 侧）。"""
     fp = tmp_path / "anom.pkl"
     store = AnomalyStore(save_path=str(fp))
     metrics = Metrics()
@@ -423,12 +447,10 @@ async def test_schedule_detection_localization_windows(tmp_path):
     await task
     with open(fp, "rb") as f:
         data = pickle.load(f)
-    loc = data[1]["localization"]
-    assert loc["windows"] == [{"start": 0, "end": 2, "kind": "garbled"}]
-    assert loc["text_spans"] == [{
-        "start": 0, "end": 2, "kind": "garbled", "ref": "0-2",
-        "title": "乱码触发窗口 [0,2)",
-    }]
+    locs = data[1]["locations"]
+    assert locs["windows"] == [{"start": 0, "end": 2, "kind": "garbled"}]
+    assert locs["hits"] == []
+    assert locs["spans"]["text"]  # resolver 可用 → 窗口字符区间
 
 
 def test_record_detection_accepts_detection_result():

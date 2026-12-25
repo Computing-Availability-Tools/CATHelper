@@ -105,39 +105,31 @@ class Metrics:
             "当前异常监控概率（运行时可通过 POST /anomaly/config 更新）",
             registry=self.registry,
         )
-        # capture（Phase-1/2 数据下沉）观测：路径状态 / 无数据 miss / 降级次数
-        self.capture_active = Gauge(
-            "vllm_anomaly_capture_active",
-            "capture 数据下沉路径是否启用（1=启用, 0=禁用/降级）",
+        # 检测算法模式（token=纯 Token 序列 / logprob=logprobs 滑窗）
+        self.algorithm = Gauge(
+            "vllm_anomaly_algorithm",
+            "当前生效检测算法模式（启动期决定）",
+            ["mode"],
             registry=self.registry,
         )
-        self.capture_data_miss_total = Counter(
-            "vllm_anomaly_capture_data_miss_total",
-            "注册请求终态未捕获到数据次数（调用链断裂/异常）",
-            registry=self.registry,
-        )
-        self.capture_degraded_total = Counter(
-            "vllm_anomaly_capture_degraded_total",
-            "capture 自动降级/关闭次数",
+        # token 模式检测数据源兜底观测：响应缺失 token_ids
+        self.token_source_miss_total = Counter(
+            "vllm_anomaly_token_source_miss_total",
+            "token 模式下响应缺失 token_ids 的次数（注入未生效/版本行为不符）",
             registry=self.registry,
         )
 
-    def set_capture_active(self, active: bool) -> None:
+    def set_algorithm(self, mode: str) -> None:
+        """设置当前生效算法模式（mode ∈ "token" | "logprob"；生效侧=1，另一侧=0）。"""
         try:
-            self.capture_active.set(1 if active else 0)
+            self.algorithm.labels(mode="token").set(1 if mode == "token" else 0)
+            self.algorithm.labels(mode="logprob").set(1 if mode == "logprob" else 0)
         except Exception:
             pass
 
-    def record_capture_miss(self) -> None:
+    def record_token_source_miss(self) -> None:
         try:
-            self.capture_data_miss_total.inc()
-        except Exception:
-            pass
-
-    def record_capture_degraded(self) -> None:
-        try:
-            self.capture_degraded_total.inc()
-            self.capture_active.set(0)
+            self.token_source_miss_total.inc()
         except Exception:
             pass
 

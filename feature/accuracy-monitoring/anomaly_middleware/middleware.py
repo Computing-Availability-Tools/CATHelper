@@ -15,17 +15,20 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
-from .env import PluginConfig, resolve_config_path
+from .env import PluginConfig, TOP_LOGPROBS_WIDTH_DEFAULT, resolve_config_path
 from .anomaly_store import AnomalyStore
-from . import capture as _capture
 from .detector_runner import DetectorRunner, schedule_detection
 from .extractor import (
     OriginalParams,
     SSEStreamProcessor,
+    extract_chat_prompt_tokenids,
     extract_chat_response,
     extract_chat_text_tokenids,
+    extract_chat_token_ids,
+    extract_completions_prompt_tokenids,
     extract_completions_response,
     extract_completions_text_tokenids,
+    extract_completions_token_ids,
     extract_reasoning_field,
     inject_params,
     save_original_params,
@@ -38,6 +41,23 @@ from .metrics import METRICS_CONTENT_TYPE, Metrics
 logger = get_logger()
 
 TARGET_PATHS = ("/v1/chat/completions", "/v1/completions")
+
+
+def _check_return_token_ids_support() -> bool:
+    """启动期特性检测：vLLM 请求协议是否支持 return_token_ids（双端点）。"""
+    try:
+        from vllm.entrypoints.openai.chat_completion.protocol import (
+            ChatCompletionRequest,
+        )
+        from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+    except Exception as exc:
+        logger.warning("vLLM 协议模块导入失败: %s", exc)
+        return False
+    for model in (ChatCompletionRequest, CompletionRequest):
+        fields = getattr(model, "model_fields", None) or {}
+        if "return_token_ids" not in fields:
+            return False
+    return True
 
 # 异常记录列表端点单次返回上限（分页用 since_id 增量拉取）
 ANOMALIES_LIST_LIMIT_MAX = 1000
@@ -69,10 +89,9 @@ class RequestContext:
     model: str
     request_id: str
     will_detect: bool
-    top_logprobs: int
+    top_logprobs: Optional[int]
     prompt: Any = None
-    # capture（Phase-1/2）engine request_id（"chatcmpl-/cmpl-<hex>"）；None=未注册
-    capture_key: Optional[str] = None
+    legacy: bool = True  # True=logprob 模式（logprobs 滑窗）；False=token 模式（纯 Token 序列）
 
 
 # --------------------------------------------------------------------------- #
@@ -115,12 +134,10 @@ def _make_replay_receive(
     return receive
 
 
-def _patch_scope(scope: dict, length: int, request_id: Optional[str] = None) -> dict:
-    """浅拷贝 scope + 拷贝 headers，改写/补 content-length；可选注入 X-Request-Id。
+def _patch_scope(scope: dict, length: int) -> dict:
+    """浅拷贝 scope + 拷贝 headers，改写/补 content-length（注入后 body 变长）。
 
-    X-Request-Id 为 capture（Phase-1/2）的跨进程关联通道：vLLM `_base_request_id`
-    优先读取该头（engine/serving.py:1082），engine request_id = f"chatcmpl-{hex}"，
-    与 sink 注册键一致。仅本进程内存中的 scope 副本，不回传客户端。
+    仅本进程内存中的 scope 副本，不回传客户端。
     """
     new_scope = dict(scope)
     new_headers = [list(h) for h in scope.get("headers", [])]
@@ -133,8 +150,6 @@ def _patch_scope(scope: dict, length: int, request_id: Optional[str] = None) -> 
             break
     if not found:
         new_headers.append([b"content-length", cl])
-    if request_id is not None:
-        new_headers.append([b"x-request-id", request_id.encode("latin-1")])
     new_scope["headers"] = new_headers
     return new_scope
 
@@ -179,9 +194,10 @@ class ResponseInterceptor:
         self._choice_texts: List[Any] = []
         self._choice_text_tokenids: List[List[int]] = []
         self._choice_reasoning_contents: List[Any] = []
-        # capture（Phase-1/2）：非空时检测数据来自进程内 sink（响应不含 logprobs）
-        self._captured_choices: List[Any] = []
-        self._response_has_logprobs = False
+        # token 模式检测输入（非流式，strip 前抽取）：
+        self._sampled_token_ids: List[List[int]] = []
+        self._prompt_tokenids: List[int] = []
+        self._token_ids_present = False
 
     async def __call__(self, message: dict) -> None:
         t = message.get("type")
@@ -263,13 +279,6 @@ class ResponseInterceptor:
         choices = data.get("choices")
         if isinstance(choices, list):
             self._choice_texts = []
-            # capture 判定（在 extract 之前）：响应是否携带 logprobs 内容。
-            # capture 生效（Class A return None）→ 无；客户端自带 logprobs（Class B）
-            # 或 capture 未生效/降级 → 有。据此分流检测数据来源。
-            self._response_has_logprobs = any(
-                isinstance(c, dict) and c.get("logprobs") is not None
-                for c in choices
-            )
             for c in choices:
                 if not isinstance(c, dict):
                     self._choice_texts.append(None)
@@ -281,6 +290,20 @@ class ResponseInterceptor:
                     )
                 else:
                     self._choice_texts.append(c.get("text"))
+        # token 检测输入抽取（strip 前；return_token_ids 注入后两模式响应均携带）
+        self._sampled_token_ids = []
+        self._prompt_tokenids = []
+        self._token_ids_present = any(
+            isinstance(c, dict) and isinstance(c.get("token_ids"), list)
+            for c in (choices if isinstance(choices, list) else [])
+        )
+        if choices and isinstance(choices, list):
+            if self._ctx.is_chat:
+                self._sampled_token_ids = extract_chat_token_ids(data)
+                self._prompt_tokenids = extract_chat_prompt_tokenids(data)
+            else:
+                self._sampled_token_ids = extract_completions_token_ids(data)
+                self._prompt_tokenids = extract_completions_prompt_tokenids(data)
         ch = choices if isinstance(choices, list) else []
         if self._ctx.is_chat:
             self._detection_results = extract_chat_response(
@@ -314,12 +337,7 @@ class ResponseInterceptor:
         return list(self._choice_texts)
 
     def get_choice_text_tokenids(self) -> List[List[int]]:
-        """per-choice 实际生成 token_id 序列（非流式取 _choice_text_tokenids；流式取 SSE 累积）。
-
-        capture 生效时来自 sink 逐步记录的 sampled token id（与响应逐位对齐）。
-        """
-        if self._captured_choices:
-            return [list(c.sampled_ids) for c in self._captured_choices]
+        """per-choice 实际生成 token_id 序列（非流式取 _choice_text_tokenids；流式取 SSE 累积）。"""
         if self._is_streaming:
             return self._sse.get_choice_text_tokenids() if self._sse is not None else []
         return list(self._choice_text_tokenids)
@@ -356,62 +374,78 @@ class ResponseInterceptor:
         ):
             return
         self._detection_scheduled = True
-        # capture 统一取数（design Phase-1）：仅"客户端未请求 logprobs（Class A）且
-        # 响应不含 logprobs"（capture 生效）时从进程内 sink 取；pop 失败 → miss
-        # 计数 + 活性自检。Class B（客户端自带）响应必有 logprobs，绝不取 sink。
-        if (
-            self._ctx.capture_key is not None
-            and not bool(self._ctx.orig.logprobs)
-            and _capture.state.status == _capture.ENABLED
-            and not self._response_has_logprobs
-        ):
-            cap = _capture.pop_detection_inputs(
-                self._ctx.capture_key, metrics=self._metrics
-            )
-            if cap:
-                self._captured_choices = list(cap)
+        common = dict(
+            request_id=self._ctx.request_id,
+            model=self._ctx.model,
+            metrics=self._metrics,
+            pending_tasks=self._pending_tasks,
+            anomaly_store=self._anomaly_store,
+            prompt=self._ctx.prompt,
+            texts=self.get_choice_texts(),
+            reasoning_contents=self.get_choice_reasoning_contents(),
+            resolver=self._resolver,
+        )
         try:
-            logprobs_list, token_ids_list = self._get_detection_inputs()
-        except Exception as exc:
-            logger.error("获取检测数据失败: %s", exc)
-            return
-        if not token_ids_list or not any(len(tid) > 0 for tid in token_ids_list):
-            return  # 空响应不检测
-        try:
+            if self._ctx.legacy:
+                logprobs_list, token_ids_list = self._get_detection_inputs()
+                if not token_ids_list or not any(len(tid) > 0 for tid in token_ids_list):
+                    return  # 空响应不检测
+                schedule_detection(
+                    self._runner,
+                    logprobs_list,
+                    token_ids_list,
+                    mode="logprob",
+                    text_tokenids=self.get_choice_text_tokenids(),
+                    prompt_tokenids=self._get_prompt_tokenids(),
+                    **common,
+                )
+                return
+            # token 模式：检测输入 = 采样 token_ids 序列（与文本按 choice 对齐）
+            token_ids_list, present = self._get_sampled_token_ids()
+            if not present:
+                # 响应缺失 token_ids（注入未生效/版本行为不符）→ miss 计数 + 告警
+                self._metrics.record_token_source_miss()
+                logger.error(
+                    "token 模式响应缺失 token_ids, 跳过检测 request_id=%s",
+                    self._ctx.request_id,
+                )
+                return
+            if not token_ids_list or not any(len(x) > 0 for x in token_ids_list):
+                return  # 空生成不检测
             schedule_detection(
                 self._runner,
-                logprobs_list,
-                token_ids_list,
-                request_id=self._ctx.request_id,
-                model=self._ctx.model,
-                metrics=self._metrics,
-                pending_tasks=self._pending_tasks,
-                anomaly_store=self._anomaly_store,
-                prompt=self._ctx.prompt,
-                texts=self.get_choice_texts(),
-                text_tokenids=self.get_choice_text_tokenids(),
-                reasoning_contents=self.get_choice_reasoning_contents(),
-                resolver=self._resolver,
+                [],
+                [np.asarray(x, dtype=np.int64) for x in token_ids_list],
+                mode="token",
+                text_tokenids=token_ids_list,
+                prompt_tokenids=self._get_prompt_tokenids(),
+                **common,
             )
         except RuntimeError as exc:
             # 无运行事件循环等：记录后跳过（不影响客户端）
             logger.warning("无法调度检测任务: %s", exc)
+        except Exception as exc:
+            logger.error("获取检测数据失败: %s", exc)
+
+    def _get_sampled_token_ids(self) -> Tuple[List[List[int]], bool]:
+        """token 模式检测输入：per-choice 采样 token_ids + 字段存在性标记。"""
+        if self._is_streaming:
+            if self._sse is not None:
+                return self._sse.get_choice_token_ids(), self._sse.token_ids_seen()
+            return [], False
+        return self._sampled_token_ids, self._token_ids_present
+
+    def _get_prompt_tokenids(self) -> List[int]:
+        if self._is_streaming:
+            return self._sse.get_prompt_tokenids() if self._sse is not None else []
+        return self._prompt_tokenids
 
     def _get_detection_inputs(
         self,
     ) -> Tuple[List[np.ndarray], List[np.ndarray]]:
-        if self._captured_choices:
-            return (
-                [c.logprobs for c in self._captured_choices],
-                [c.token_ids for c in self._captured_choices],
-            )
         if self._is_streaming:
             lp_all, tid_all = (
                 self._sse.get_detection_data() if self._sse is not None else ([], [])
-            )
-            # 流式在此判定响应是否携带 logprobs（capture pop 的前置条件）
-            self._response_has_logprobs = self._response_has_logprobs or any(
-                len(r) > 0 for r in tid_all
             )
             return lp_all, tid_all
         logprobs_all = [r[0] for r in self._detection_results]
@@ -435,6 +469,14 @@ class AnomalyMiddleware:
         self._runner: Optional[DetectorRunner] = None
         self._anomaly_store: Any = None
         self._monitor_rate = self.config.monitor_rate
+        # 算法由 VLLM_ANOMALY_ALGORITHM 决定（默认 logprob）；
+        # VLLM_ANOMALY_TOP_LOGPROBS 仅是 topk logprob 采集宽度
+        self._legacy: bool = self.config.algorithm == "logprob"
+        self._legacy_n_detect: int = (
+            self.config.top_logprobs
+            if self.config.top_logprobs is not None
+            else TOP_LOGPROBS_WIDTH_DEFAULT
+        )
         self.metrics.set_monitor_rate(self._monitor_rate)
 
         if not self.config.enabled:
@@ -454,47 +496,80 @@ class AnomalyMiddleware:
         else:
             logger.info("异常本地保存未开启, 仅维护内存异常编号")
 
-        # ④ resolve_config_path() — fail-fast on missing
-        cfg_path = resolve_config_path()
-
-        # ⑤ 加载 tokenizer — fail-fast on failure
-        from .token_resolver import acquire_tokenizer_sync, TokenTextResolver
-        tok = acquire_tokenizer_sync(explicit=self.config.tokenizer_model)
+        # ④ 加载 tokenizer — fail-fast on failure（同时取本地源路径，token 模式词表构建用）
+        from .token_resolver import acquire_tokenizer_with_source, TokenTextResolver
+        tok, tokenizer_source = acquire_tokenizer_with_source(
+            explicit=self.config.tokenizer_model
+        )
         self._resolver = TokenTextResolver(tok)
-        logger.info("tokenizer 已加载")
+        logger.info("tokenizer 已加载 (source=%s)", tokenizer_source)
 
-        # ⑤ 生成 tk2cat — soft degrade
-        try:
-            from .token_categorizer import generate_tk2cat
-            self._tk2cat, self._vocab_size = generate_tk2cat(tok)
-            logger.info(
-                "tk2cat 已加载 (vocab_size=%d)",
-                self._vocab_size,
-            )
-        except Exception as exc:
-            logger.warning(
-                "tk2cat 生成失败, 检测降级为无词表: %s", exc
-            )
+        # ⑤ 算法模式决策：VLLM_ANOMALY_ALGORITHM（默认 logprob）；token 模式需
+        #    vLLM 协议支持 return_token_ids 且词表可构建，任一不满足 → 软降级 legacy
+        if not self._legacy:
+            self._legacy = not _check_return_token_ids_support()
+            if self._legacy:
+                logger.warning("vLLM 协议不支持 return_token_ids, 软降级为 legacy 算法")
+        if not self._legacy:
+            try:
+                from .token_detector import load_vocab_bundle
 
-        # ⑥ eager 构造 ILLDetector — fail-fast on failure
-        from .detector import ILLDetector
-        ILLDetector(cfg_path)
+                load_vocab_bundle(tokenizer_source)
+                logger.info("token 模式词表预热完成 (source=%s)", tokenizer_source)
+            except Exception as exc:
+                logger.warning("token 模式词表构建失败, 软降级为 legacy 算法: %s", exc)
+                self._legacy = True
 
-        # ⑦ 构造 DetectorRunner（含 ProcessPoolExecutor）
+        # ⑥ legacy：detector.yaml fail-fast + tk2cat 生成（soft degrade）+ eager 校验
+        cfg_path = None
+        if self._legacy:
+            cfg_path = resolve_config_path()
+            try:
+                from .token_categorizer import generate_tk2cat
+
+                self._tk2cat, self._vocab_size = generate_tk2cat(tok)
+                logger.info(
+                    "tk2cat 已加载 (vocab_size=%d)",
+                    self._vocab_size,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "tk2cat 生成失败, 检测降级为无词表: %s", exc
+                )
+            from .detector import ILLDetector
+
+            ILLDetector(cfg_path)
+
+        # ⑦ 构造 DetectorRunner（含 ProcessPoolExecutor；按算法模式分发）
+        algo = "logprob" if self._legacy else "token"
+        self._algo = algo
         self._runner = DetectorRunner(
             cfg_path,
             max_workers=self.config.detector_workers,
-            topk_n=self.config.top_logprobs,
+            topk_n=self._legacy_n_detect if self._legacy else None,
             tk2cat=self._tk2cat,
             vocab_size=self._vocab_size,
+            algo=algo,
+            tokenizer_target=None if self._legacy else tokenizer_source,
+        )
+        self.metrics.set_algorithm("logprob" if self._legacy else "token")
+        logger.info(
+            "检测算法模式: %s (algorithm=%s, top_logprobs=%s)",
+            algo,
+            self.config.algorithm,
+            self.config.top_logprobs,
         )
 
-        # ⑧ capture（Phase-1/2 数据下沉）——fail-safe：任何失败仅关闭 capture，
-        # 不影响检测功能（旧 JSON 路径全程保留）。
-        try:
-            _capture.install(metrics=self.metrics)
-        except Exception as exc:  # pragma: no cover - install 内部已兜底
-            logger.warning("capture install 异常（不影响检测功能）: %s", exc)
+        # ⑧ NPU rejection_sampler 性能补丁状态检查（只读、fail-safe，仅日志；
+        #    磁盘补丁由 tools/patch_npu_rejection_sampler.py 在拉起 vllm serve
+        #    前执行——worker 子进程此时已 import 该模块，现场改文件对本次无效）
+        if algo == "logprob":
+            try:
+                from .npu_compat import log_patch_status
+
+                log_patch_status(logger)
+            except Exception as exc:
+                logger.warning("NPU 补丁状态检查失败(忽略): %s", exc)
 
     async def __call__(self, scope: dict, receive, send) -> None:
         if scope.get("type") != "http":
@@ -555,24 +630,11 @@ class AnomalyMiddleware:
             if isinstance(body, dict)
             else None
         )
-        new_body = inject_params(body, is_chat, self.config.top_logprobs)
-        request_id = uuid.uuid4().hex
-        # capture 注册 + X-Request-Id 注入（engine request_id 与注册键一致）
-        capture_key: Optional[str] = None
-        if _capture.state.status == _capture.ENABLED:
-            engine_key = ("chatcmpl-" if is_chat else "cmpl-") + request_id
-            _capture.on_request_intercepted(
-                engine_key,
-                client_logprobs=bool(orig.logprobs),
-                n=orig.n,
-                n_detect=self.config.top_logprobs,
-            )
-            if _capture.state.status == _capture.ENABLED:
-                capture_key = engine_key
-        new_scope = _patch_scope(
-            scope, len(new_body),
-            request_id=request_id if capture_key is not None else None,
+        new_body = inject_params(
+            body, is_chat, self._legacy_n_detect, legacy=self._legacy
         )
+        request_id = uuid.uuid4().hex
+        new_scope = _patch_scope(scope, len(new_body))
         model = body.get("model") if isinstance(body, dict) else "unknown"
         ctx = RequestContext(
             orig=orig,
@@ -580,9 +642,9 @@ class AnomalyMiddleware:
             model=model,
             request_id=request_id,
             will_detect=True,
-            top_logprobs=self.config.top_logprobs,
+            top_logprobs=self._legacy_n_detect if self._legacy else None,
             prompt=prompt,
-            capture_key=capture_key,
+            legacy=self._legacy,
         )
         replay = _make_replay_receive(receive, new_body)
         interceptor = ResponseInterceptor(
@@ -698,45 +760,25 @@ class AnomalyMiddleware:
         if not isinstance(data, dict):
             await self._send_json(send, 400, {"error": "body must be a JSON object"})
             return
-        has_rate = "monitor_rate" in data
-        has_capture = "capture_enabled" in data
-        if not has_rate and not has_capture:
+        if "monitor_rate" not in data:
+            await self._send_json(send, 400, {"error": "missing 'monitor_rate' field"})
+            return
+        has_rate = True
+        value = data["monitor_rate"]
+        try:
+            rate = float(value)
+        except (TypeError, ValueError):
+            await self._send_json(send, 400, {"error": "monitor_rate must be a number"})
+            return
+        if not (0.0 <= rate <= 1.0):
             await self._send_json(send, 400, {
-                "error": "missing 'monitor_rate' or 'capture_enabled' field"
+                "error": f"monitor_rate must be 0.0-1.0, got: {rate}"
             })
             return
-        rate = None
-        if has_rate:
-            value = data["monitor_rate"]
-            try:
-                rate = float(value)
-            except (TypeError, ValueError):
-                await self._send_json(send, 400, {"error": "monitor_rate must be a number"})
-                return
-            if not (0.0 <= rate <= 1.0):
-                await self._send_json(send, 400, {
-                    "error": f"monitor_rate must be 0.0-1.0, got: {rate}"
-                })
-                return
-            self._monitor_rate = rate
-            self.metrics.set_monitor_rate(rate)
-            logger.info("monitor_rate 已更新: %s", rate)
-        # capture 热关闭/重开（design §5.3 回退通道，不重启服务）
-        capture_state = "unchanged"
-        if has_capture:
-            want = bool(data["capture_enabled"])
-            if not want and _capture.state.status == _capture.ENABLED:
-                _capture.degrade("operator hot-disable via /anomaly/config",
-                                 metrics=self.metrics)
-                capture_state = "disabled"
-            elif want and _capture.state.status != _capture.ENABLED:
-                _capture.install(metrics=self.metrics)
-                capture_state = "enabled" if _capture.state.status == _capture.ENABLED \
-                    else "install-failed"
-        out = {"capture": capture_state}
-        if rate is not None:
-            out["monitor_rate"] = rate
-        await self._send_json(send, 200, out)
+        self._monitor_rate = rate
+        self.metrics.set_monitor_rate(rate)
+        logger.info("monitor_rate 已更新: %s", rate)
+        await self._send_json(send, 200, {"monitor_rate": rate})
 
     def shutdown(self) -> None:
         for t in list(self._pending_tasks):
@@ -744,4 +786,3 @@ class AnomalyMiddleware:
         self._pending_tasks.clear()
         if self._runner is not None:
             self._runner.shutdown()
-        _capture.shutdown()
