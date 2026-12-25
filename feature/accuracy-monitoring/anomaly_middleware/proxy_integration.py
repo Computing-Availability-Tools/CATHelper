@@ -33,10 +33,13 @@ from .env import PluginConfig, resolve_config_path
 from .extractor import (
     OriginalParams,
     SSEStreamProcessor,
+    extract_chat_prompt_tokenids,
     extract_chat_response,
     extract_chat_text_tokenids,
+    extract_completions_prompt_tokenids,
     extract_completions_response,
     extract_completions_text_tokenids,
+    extract_reasoning_field,
     save_original_params,
     strip_chat_response,
     strip_completions_response,
@@ -79,6 +82,23 @@ class StaticTokenTextResolver:
         txt = txt if txt else None
         self._cache[tid] = txt
         return txt
+
+    def decode_ids(self, token_ids: Any) -> Optional[str]:
+        """组解码（best effort）：逐 id 查表拼接。
+
+        proxy 无 tokenizer，多字节字符的字节碎片表项拼接后仍不完整
+        （U+FFFD 碎片）；localization 按不完整单元处理（继续并组/失败计数），
+        最终走近似对齐或降级路径，不会产出错位高亮。
+        """
+        if not isinstance(token_ids, (list, tuple)) or not token_ids:
+            return None
+        parts: List[str] = []
+        for tid in token_ids:
+            t = self.resolve(tid)
+            if t is None:
+                return None
+            parts.append(t)
+        return "".join(parts)
 
 
 def _load_json_object(path: str, what: str) -> Dict[str, Any]:
@@ -180,6 +200,8 @@ class ProxyStreamProcessor:
         self._choice_texts: List[Optional[str]] = []
         self._choice_tokenids: List[List[int]] = []
         self._choice_reasonings: List[Optional[str]] = []
+        # prompt_tokenids（chat 顶层 / completions choices[i] 内；strip 前抽取）
+        self._prompt_tokenids: List[int] = []
         # 跨 attempt 文本累积（choices[0]，与原 proxy generated_token 语义一致；
         # recompute 重试后 rewrite content 用，检测数据不用）
         self._text_total = ""
@@ -307,6 +329,12 @@ class ProxyStreamProcessor:
         choices = data.get("choices")
         ch = choices if isinstance(choices, list) else []
         # 抽取（必须在 strip 之前，token 字段才保持 token_id: 形态）
+        # prompt_tokenids：chat 顶层 / completions choices[i] 内（strip 前抽取）
+        self._prompt_tokenids = (
+            extract_chat_prompt_tokenids(data)
+            if self._is_chat
+            else extract_completions_prompt_tokenids(data)
+        )
         if self._is_chat:
             self._detection_results = extract_chat_response(data, self._n_detect)
             self._choice_tokenids = extract_chat_text_tokenids(data)
@@ -316,7 +344,7 @@ class ProxyStreamProcessor:
                 for c in ch
             ]
             self._choice_reasonings = [
-                (c.get("message") or {}).get("reasoning_content")
+                extract_reasoning_field(c.get("message"))
                 if isinstance(c, dict) else None
                 for c in ch
             ]
@@ -375,6 +403,12 @@ class ProxyStreamProcessor:
         if self._stream:
             return self._sse.get_choice_texts()
         return list(self._choice_texts)
+
+    def get_prompt_tokenids(self) -> List[int]:
+        """prompt_token_ids（非流式 finish 时抽取；流式取 SSE 首块捕获）。"""
+        if self._stream:
+            return self._sse.get_prompt_tokenids()
+        return list(self._prompt_tokenids)
 
     def get_tokenids(self) -> List[List[int]]:
         if self._stream:
@@ -445,6 +479,10 @@ class ProxyAnomalyMiddleware(_AnomalyMiddlewareBase):
         self.metrics = Metrics()
         self._pending_tasks: set = set()
         self._monitor_rate = self.config.monitor_rate
+        # proxy 形态固定 legacy 滑窗算法（复用单机版 __call__/ResponseInterceptor）
+        self._legacy = True
+        self._algo = "logprob"
+        self._legacy_n_detect = 20
         self.metrics.set_monitor_rate(self._monitor_rate)
         self._resolver = None
         self._tk2cat = None
@@ -478,18 +516,34 @@ class ProxyAnomalyMiddleware(_AnomalyMiddlewareBase):
             "词表类别映射已加载: %s (entries=%d, vocab_size=%d); 文本表: %s",
             tk2cat_path, len(tk2cat), vocab_size, text_path,
         )
+        # proxy 形态固定 logprob 滑窗算法（无 tokenizer/词表 bundle 依赖，
+        # 不支持 token 算法）；VLLM_ANOMALY_TOP_LOGPROBS 仅是采集宽度，
+        # 未设置 → 回退 20
+        if self.config.algorithm == "token":
+            logger.warning(
+                "proxy 形态不支持 token 算法（无 tokenizer/词表依赖）, 保持 logprob 算法"
+            )
+        if self.config.top_logprobs is None:
+            logger.warning(
+                "proxy 形态固定 logprob 算法, VLLM_ANOMALY_TOP_LOGPROBS 未设置, "
+                "采集宽度回退 20"
+            )
+            self._n_detect = 20
+        else:
+            self._n_detect = self.config.top_logprobs
         # eager 验证 + 检测进程池（与单机版一致）
         ILLDetector(cfg_path)
         self._runner = DetectorRunner(
             cfg_path,
             max_workers=self.config.detector_workers,
-            topk_n=self.config.top_logprobs,
+            topk_n=self._n_detect,
             tk2cat=tk2cat,
             vocab_size=vocab_size,
+            algo="logprob",
         )
         logger.info(
             "检测进程池已就绪: workers=%d topk_n=%d monitor_rate=%s",
-            self.config.detector_workers, self.config.top_logprobs, self._monitor_rate,
+            self.config.detector_workers, self._n_detect, self._monitor_rate,
         )
 
 
@@ -536,6 +590,10 @@ class ProxyAnomalyController:
         self._runner: Optional[DetectorRunner] = None
         self._anomaly_store: Optional[AnomalyStore] = None
         self._monitor_rate = self.config.monitor_rate
+        # proxy 形态固定 legacy（复用单机版 __call__/ResponseInterceptor）
+        self._legacy = True
+        self._algo = "logprob"
+        self._legacy_n_detect = 20  # 下方按 config 修正
         self.metrics.set_monitor_rate(self._monitor_rate)
 
         if not self.config.enabled:
@@ -572,6 +630,22 @@ class ProxyAnomalyController:
         )
         logger.info("token 文本表已加载: %s (entries=%d)", text_path, len(text_map))
 
+        # proxy 形态固定 logprob 滑窗算法（无 tokenizer/词表 bundle 依赖，
+        # 不支持 token 算法）；VLLM_ANOMALY_TOP_LOGPROBS 仅是采集宽度，
+        # 未设置 → 回退 20
+        if self.config.algorithm == "token":
+            logger.warning(
+                "proxy 形态不支持 token 算法（无 tokenizer/词表依赖）, 保持 logprob 算法"
+            )
+        if self.config.top_logprobs is None:
+            logger.warning(
+                "proxy 形态固定 logprob 算法, VLLM_ANOMALY_TOP_LOGPROBS 未设置, "
+                "采集宽度回退 20"
+            )
+            self._n_detect = 20
+        else:
+            self._n_detect = self.config.top_logprobs
+        self._legacy_n_detect = self._n_detect
         # eager 构造验证（numpy/配置/阈值；worker 各自构造）
         ILLDetector(cfg_path)
 
@@ -579,13 +653,14 @@ class ProxyAnomalyController:
         self._runner = DetectorRunner(
             cfg_path,
             max_workers=self.config.detector_workers,
-            topk_n=self.config.top_logprobs,
+            topk_n=self._n_detect,
             tk2cat=tk2cat,
             vocab_size=vocab_size,
+            algo="logprob",
         )
         logger.info(
             "检测进程池已就绪: workers=%d topk_n=%d",
-            self.config.detector_workers, self.config.top_logprobs,
+            self.config.detector_workers, self._n_detect,
         )
 
     # ---- 请求入口（§5.5 采样 + §3.1 注入） ---- #
@@ -599,8 +674,9 @@ class ProxyAnomalyController:
             return None
         orig = save_original_params(req_data, is_chat)
         # 注入检测所需参数（dict 级，规则与 extractor.inject_params 一致：
-        # 注入值 = max(客户端原值, N)；return_tokens_as_token_ids 恒为 True）
-        n = self.config.top_logprobs
+        # 注入值 = max(客户端原值, N)；return_tokens_as_token_ids 恒为 True；
+        # 另注入 return_token_ids 获取 prompt_token_ids 落盘留档）
+        n = self._n_detect
         if is_chat:
             client_top = req_data.get("top_logprobs")
             req_data["top_logprobs"] = (
@@ -613,6 +689,7 @@ class ProxyAnomalyController:
                 max(client_logp, n) if client_logp is not None else n
             )
         req_data["return_tokens_as_token_ids"] = True
+        req_data["return_token_ids"] = True
         prompt = req_data.get("messages" if is_chat else "prompt")
         stream_flag = bool(req_data.get("stream", False))
         request_id = uuid.uuid4().hex
@@ -620,7 +697,7 @@ class ProxyAnomalyController:
         processor = ProxyStreamProcessor(
             is_chat=is_chat,
             orig=orig,
-            n_detect=self.config.top_logprobs,
+            n_detect=self._n_detect,
             resolver=self._resolver,
             stream=stream_flag,
         )
@@ -631,7 +708,7 @@ class ProxyAnomalyController:
             model=model,
             request_id=request_id,
             prompt=prompt,
-            n_detect=self.config.top_logprobs,
+            n_detect=self._n_detect,
             processor=processor,
         )
 
@@ -699,6 +776,8 @@ class ProxyAnomalyController:
                 texts=ctx.processor.get_texts(),
                 text_tokenids=ctx.processor.get_tokenids(),
                 reasoning_contents=ctx.processor.get_reasonings(),
+                mode="logprob",
+                prompt_tokenids=ctx.processor.get_prompt_tokenids(),
             )
         except RuntimeError as exc:
             logger.warning("无法调度检测任务: %s", exc)

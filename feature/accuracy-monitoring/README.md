@@ -11,8 +11,16 @@
 
 组件核心功能点：
 
-- **透明无侵入检测**：透明拦截推理请求，强制采集 logprobs 与 token_id，后台运行异常
-  检测算法，检测全过程对客户端无感知——不影响响应状态、不阻塞响应返回、不泄漏内部参数。
+- **透明无侵入检测**：透明拦截推理请求，注入轻量采集参数，
+  后台运行异常检测算法，检测全过程对客户端无感知——不影响响应状态、不阻塞响应返回、
+  不泄漏内部参数。
+
+组件内置**双检测算法**，由 `VLLM_ANOMALY_ALGORITHM` 切换（默认 logprob）：
+
+| 模式 | 触发条件 | 检出类型 | 说明 |
+|---|---|---|---|
+| **logprob 模式（默认）** | 未设置或 `=logprob` | 生僻字（1）、乱码（2）、重复（3）、NaN（4） | logprobs 滑窗算法，注入 logprobs/top_logprobs 组；topk 采集宽度由 `VLLM_ANOMALY_TOP_LOGPROBS` 决定（默认 20） |
+| **token 模式** | `=token` | 乱码（生僻字和乱码合并，ill_type=2）、重复（3） | 纯 Token 序列检测，注入轻量 `return_token_ids`，引擎零 logprobs 计算 |
 - **Prometheus 指标暴露**：通过独立指标端点（默认 `/anomaly/metrics`）暴露检测结果，
   对接主流监控体系。
 - **Web 可视化监控**：独立的 Web 服务，支持多实例聚合可视化异常检测现象，并支持可配置
@@ -32,8 +40,11 @@
 ### 2.1 安装
 
 ```shell
+# clone 项目
+git clone https://github.com/Computing-Availability-Tools/CATHelper.git
+
 # 进入项目路径
-cd accuracy-monitoring/
+cd ./CATHelper/feature/accuracy-monitoring
 
 # 安装包
 pip install -e .
@@ -44,12 +55,12 @@ pip install -e .
 ### 2.2 部署
 
 在拉起 vLLM 服务的命令中附加精度异常检测中间件 `--middleware anomaly_middleware.AnomalyMiddleware`：
-
 ```shell
 vllm serve <model> --middleware anomaly_middleware.AnomalyMiddleware
 ```
-
-请确保当前使用的 vLLM 版本支持 `--middleware` 参数。
+> 说明：
+> (1) 请确保当前使用的 vLLM 版本支持 `--middleware` 参数；
+> (2) 当前推理精度异常检测默认采用 logprob 检测算法，若部署在 NPU 环境下，推理开启投机解码时请按照下方 2.6 小节中方式推理前先执行 vllm 代码修复脚本。
 
 ### 2.3 可选环境变量
 
@@ -59,19 +70,23 @@ vllm serve <model> --middleware anomaly_middleware.AnomalyMiddleware
 |---|---|---|
 | `VLLM_ANOMALY_ENABLED` | `1` | 总开关，`0`/`false` → 纯透传不检测 |
 | `VLLM_ANOMALY_MONITOR_RATE` | `1.0` | 请求被异常监控的概率，范围 0.0-1.0，`0` 不检测 |
-| `VLLM_ANOMALY_TOP_LOGPROBS` | `20` | 注入的 top-logprobs 数量，范围 1-20 |
+| `VLLM_ANOMALY_ALGORITHM` | `logprob` | **检测算法选择器**：`logprob`（logprobs 滑窗检测，默认）/ `token`（纯 Token 序列检测） |
+| `VLLM_ANOMALY_SAVE_PATH` | None | 异常详细数据保存到本地，可做详细分析，建议开启。默认不开启，如需开启，请配置保存的路径，配置方式见下方配置方式中（2）。 |
 | `VLLM_ANOMALY_METRICS_PATH` | `/anomaly/metrics` | 指标端点路径 |
+| `VLLM_ANOMALY_TOP_LOGPROBS` | None | logprob 模式下 topk logprob **采集/注入宽度**（1-20），未设置默认 20|
 | `VLLM_ANOMALY_TOKENIZER_MODEL` | None | 显式指定模型绝对路径 |
-| `VLLM_ANOMALY_SAVE_PATH` | None | 异常详细数据保存到本地，如需开启，请配置保存的路径。默认不开启 |
+| `VLLM_ANOMALY_DETECTOR_WORKERS` | `4` | 检测进程池 worker 数 |
+
 
 #### 配置方式
 
 ##### (1) 配置示例
 
-以 `VLLM_ANOMALY_TOP_LOGPROBS` 为例，当需要显式设置其取值时，可在拉起服务前配置全局环境变量：
+以 `VLLM_ANOMALY_ALGORITHM` 为例：默认 logprob 滑窗算法，无需配置；如需切换
+token 模式（纯 Token 序列检测，引擎零 logprobs 计算），显式设置：
 
 ```shell
-export VLLM_ANOMALY_TOP_LOGPROBS=10  # 配置 VLLM_ANOMALY_TOP_LOGPROBS 为 10
+export VLLM_ANOMALY_ALGORITHM=token  # 切换 token 模式（不设置/设 logprob → 默认 logprob 模式）
 vllm serve <model> --middleware anomaly_middleware.AnomalyMiddleware
 ```
 
@@ -92,10 +107,14 @@ b) 开启该功能后，异常详细信息将保存到本地，便于后续做�
 | `time` | 时间戳 |
 | `prompt` | 请求 prompt |
 | `ill_type` | 异常类型 |
-| `topk_logprobs` | topk logprobs |
-| `tokens_ids` | topk token ids |
-| `text_tokenids` | 推理输出 token ids |
+| `algo` | 检出算法模式（`token` / `logprob`，与 `vllm_anomaly_algorithm` gauge 一致） |
+| `locations` | token 级异常位置（`{hits, windows}`，两算法同构；webui 历史导入直接对齐高亮，无需重算） |
+| `topk_logprobs` | topk logprobs（仅 logprob 模式） |
+| `tokens_ids` | topk token ids（仅 logprob 模式） |
+| `text_tokenids` | 推理输出 token ids（token 模式=采样序列） |
+| `prompt_tokenids` | 输入 prompt token ids（两模式均保存） |
 | `text` | 推理输出文本 |
+| `reasoning_content` | 思维链文本（thinking 模型） |
 | `model_name` | 模型名称 |
 
 ##### (3) VLLM_ANOMALY_MONITOR_RATE 详细介绍
@@ -135,13 +154,33 @@ curl http://${host_ip}:${host_port}/anomaly/metrics
 
 当前端点已对接[章节 4（推理精度异常监控 Web 界面）](#4-推理精度异常监控-web-界面)，可通过 Web 界面实时监控异常情况。
 
+### 2.6 NPU 性能补丁（logprob 模式）
+
+NPU（vllm + vllm-ascend，版本在 0.33 及以下）上同时开启投机解码与 logprobs 采样时，vLLM 源码
+`vllm/v1/sample/rejection_sampler.py` 中一条语句会触发 D2H 同步瓶颈，实测端到端
+延时相比基准多 50%（GPU 无此问题，vLLM 上游新版本已修复）。使用 logprob 模式
+（`VLLM_ANOMALY_ALGORITHM` 默认即 logprob）前，请在拉起 vllm serve **之前**执行一次
+自包含补丁脚本（PD 分离 D 节点同样执行，脚本不依赖本组件安装）：
+
+```shell
+# 一键修复，并备份原文件
+python tools/patch_npu_rejection_sampler.py
+
+# 只对检查环境，不做修改
+python tools/patch_npu_rejection_sampler.py --check    
+
+# 恢复修改
+python tools/patch_npu_rejection_sampler.py --restore  
+```
+
+
 ## 3 PD 分离场景部署
 
 ### 3.1 部署架构
 
 PD 分离（Prefill/Decode Disaggregation）将推理过程拆分为两个阶段：P 节点（Prefill）处理输入 prompt、生成 KV 缓存，D 节点（Decode）逐 token 解码、产出输出内容。P 节点与 D 节点分别以 `vllm serve` 命令拉起（配置 KV 传输相关参数），由 vllm-ascend 提供的服务化代理脚本（load_balance_proxy，下称 proxy）统一编排请求转发：所有客户端请求先到达 proxy，经 proxy 调度至 P/D 节点完成推理，D 节点的输出响应流经 proxy 返回客户端。
 
-精度异常检测组件部署在 proxy 所在服务器（proxy 一般部署在通用服务器，P/D 节点部署在计算服务器），集成在请求转发路径上，作为全局唯一检测点：推理请求经 proxy 转发时自动完成采集参数（logprobs、token_id）注入，输出响应流经 proxy 时自动完成响应恢复与检测数据采集，异常检测在 proxy 后台执行，全过程对客户端无感知。
+精度异常检测组件部署在 proxy 所在服务器（proxy 一般部署在通用服务器，P/D 节点部署在计算服务器），集成在请求转发路径上，作为全局唯一检测点：推理请求经 proxy 转发时自动完成采集参数注入（token 模式注入 `return_token_ids`；logprob 模式注入 logprobs 组），输出响应流经 proxy 时自动完成响应恢复与检测数据采集，异常检测在 proxy 后台执行，全过程对客户端无感知。
 
 ```mermaid
 flowchart TB
@@ -162,8 +201,11 @@ flowchart TB
 ### 3.2 安装
 
 ```shell
+# clone 项目
+git clone https://github.com/Computing-Availability-Tools/CATHelper.git
+
 # 进入项目路径
-cd accuracy-monitoring/
+cd ./CATHelper/feature/accuracy-monitoring
 
 # 安装包
 pip install -e .
@@ -288,7 +330,9 @@ curl http://$host_ip:$host_port/anomaly/metrics
 
 ## 5 检测算法阈值配置
 
-检测器算法默认参数在 `configs/detector.yaml`，包含窗口大小、各类异常阈值等，用户可根据需要进行配置：
+### 5.1 logprob 模式（logprobs 滑窗）
+
+检测器算法默认参数在 `configs/detector.yaml`（**仅 logprob 模式使用**），包含窗口大小、各类异常阈值等，用户可根据需要进行配置：
 
 ```yaml
 window_size: 128    # 检测窗口大小
@@ -329,7 +373,11 @@ repetition:         # 重复检测
 | `vllm_anomaly_last_rare_character` | Gauge | `model` | 最近生僻字结果（ill_type=1） |
 | `vllm_anomaly_last_garbled` | Gauge | `model` | 最近乱码结果（ill_type=2） |
 | `vllm_anomaly_last_repetition` | Gauge | `model` | 最近重复结果（ill_type=3） |
-| `vllm_anomaly_last_nan_value` | Gauge | `model` | 最近 NaN 结果（ill_type=4） |
+| `vllm_anomaly_last_nan_value` | Gauge | `model` | 最近 NaN 结果（ill_type=4，仅 logprob 触发） |
+| `vllm_anomaly_algorithm` | Gauge | `mode` | 当前生效算法模式：`token`/`logprob` 各取 1/0 |
+| `vllm_anomaly_token_source_miss_total` | Counter | — | token 模式下响应缺失 token_ids 计数（持续增长需人工介入） |
+| `vllm_anomaly_last_id` | Gauge | `model` | 最近一次检出异常的编号 |
+| `vllm_anomaly_last_timestamp_seconds` | Gauge | `model` | 最近一次检出异常的时间戳 |
 
-`ill_type` 取值：`0`=normal, `1`=rare_character, `2`=garbled, `3`=repetition, `4`=nan_value。
-`model` 标签来自请求体 `model` 字段，缺失用 `"unknown"`。
+`ill_type` 取值：`0`=normal, `1`=rare_character（token 模式=生僻字/乱码合并）, `2`=garbled, `3`=repetition, `4`=nan_value。
+token 模式仅产出 1/3；`model` 标签来自请求体 `model` 字段，缺失用 `"unknown"`。

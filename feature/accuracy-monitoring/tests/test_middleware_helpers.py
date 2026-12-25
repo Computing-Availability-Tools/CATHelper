@@ -110,10 +110,15 @@ def _make_mw_with_fake(fake_app, **cfg):
             os.environ["VLLM_ANOMALY_ENABLED"] = old
     mw.config = PluginConfig(
         enabled=cfg.get("enabled", True),
+        algorithm=cfg.get("algorithm", "logprob"),
         top_logprobs=cfg.get("top_logprobs", 20),
         monitor_rate=cfg.get("monitor_rate", 1.0),
     )
     mw._monitor_rate = mw.config.monitor_rate
+    mw._legacy = mw.config.algorithm == "logprob"
+    mw._legacy_n_detect = (
+        mw.config.top_logprobs if mw.config.top_logprobs is not None else 20
+    )
     mw.metrics.set_monitor_rate(mw._monitor_rate)
     # _runner/_resolver/_anomaly_store 已为 None（enabled=False 构造）
     return mw

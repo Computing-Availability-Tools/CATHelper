@@ -7,7 +7,9 @@
 
 `accuracy-monitoring`（推理精度异常检测工具）已在推理链路中实时检测四类异常
 （生僻字 / 乱码 / 重复 / NaN），并通过独立 Prometheus 端点 `GET /anomaly/metrics`
-暴露聚合指标。本服务通过轮询各实例 `/anomaly/metrics` 聚合展示：
+暴露聚合指标。本服务通过轮询各实例 `/anomaly/metrics` 聚合展示（含算法模式 gauge
+`vllm_anomaly_algorithm`，用于区分当前实例的检测算法）：
+
 
 - 累计统计看板（总请求 / 总异常 / 累计异常率 / 检测错误）
 - 异常检出趋势（1h / 4h / 8h / 16h / 24h 时间窗，分层存储控制内存）
@@ -43,6 +45,13 @@ instances:
   - name: vllm-prod-2
     url: http://10.0.0.2:8000
     paused: false            # 可选，默认 false
+
+# Web 界面对异常用例 token 序列解码，可选
+models:
+  DeepSeek-V4.1-Flash:   # --served-model-name
+    tokenizer_path: xxx   # 模型词表路径
+  Qwen3-0.6B:  # --served-model-name
+    tokenizer_path: xxx   # 模型词表路径
 
 store:
   event_capacity: 1000

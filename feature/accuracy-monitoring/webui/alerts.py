@@ -35,6 +35,16 @@ ILL_LABELS = {
     "unknown": "未知",
 }
 
+def ill_label(ill_type: str, algo: str = "logprob") -> str:
+    """异常类型中文标签。
+
+    token 模式合并类型自 ill_type=2 起统一命名为「乱码」（events.py 全局映射自动渲染）；
+    此处 rare_character+token 分支仅作用于历史数据（旧版 token 记录的 ill_type=1）。"""
+    if ill_type == "rare_character":
+        return "生僻字/乱码" if algo == "token" else "生僻字"
+    return ILL_LABELS.get(ill_type, ill_type)
+
+
 # 各渠道机器人 Webhook 前缀；命中后自动转换为对应渠道的消息格式
 FEISHU_WEBHOOK_PREFIXES = (
     "https://open.feishu.cn/open-apis/bot/v2/hook/",
@@ -69,7 +79,7 @@ def alert_text(alert: "Alert") -> str:
         f"告警规则: {alert.rule_name}\n"
         f"实例: {alert.instance}\n"
         f"模型: {alert.model or '-'}\n"
-        f"异常类型: {ILL_LABELS.get(alert.ill_type, alert.ill_type)}\n"
+        f"异常类型: {ill_label(alert.ill_type, alert.algo)}\n"
         f"窗口计数: {alert.count}\n"
         f"触发时间: {_fmt_ts(alert.ts)}"
     )
@@ -116,7 +126,7 @@ def email_subject(alert: "Alert") -> str:
     return (
         "【推理精度异常监控】"
         f"{alert.rule_name} · {alert.instance} · "
-        f"{ILL_LABELS.get(alert.ill_type, alert.ill_type)}"
+        f"{ill_label(alert.ill_type, alert.algo)}"
     )
 
 
@@ -158,6 +168,7 @@ class Alert:
     model: str
     ill_type: str
     count: int
+    algo: str = "logprob"  # 检出算法模式（"token" | "logprob"），历史 ill_type=1 文案渲染依据
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -168,6 +179,7 @@ class Alert:
             "model": self.model,
             "ill_type": self.ill_type,
             "count": self.count,
+            "algo": self.algo,
         }
 
 
@@ -232,6 +244,7 @@ class AlertEngine:
                     model=event.model,
                     ill_type=event.ill_type,
                     count=len(q),
+                    algo=getattr(event, "algo", "logprob"),
                 )
                 self._buffer.append(alert)
                 q.clear()
